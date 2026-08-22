@@ -3,7 +3,7 @@ module tcp-pep-go
 go 1.26.4
 
 require (
-	github.com/klauspost/reedsolomon v1.14.0
+	github.com/klauspost/reedsolomon v1.14.2
 	github.com/redis/go-redis/v9 v9.20.0
 	github.com/tidwall/redcon v1.6.2
 	gopkg.in/yaml.v3 v3.0.1
