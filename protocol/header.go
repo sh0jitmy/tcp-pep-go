@@ -40,6 +40,21 @@ const (
 	TypeNak PacketType = 0x6
 	// TypeLqr represents a Link Quality Report carrying block loss counts.
 	TypeLqr PacketType = 0x7
+	// TypeCtxSync synchronizes header/compression context state between peers (REQ-TRN-03/04).
+	TypeCtxSync PacketType = 0x8
+	// TypeCtxSyncReq requests context resynchronization upon mismatch or unknown StreamID (REQ-TRN-04).
+	TypeCtxSyncReq PacketType = 0x9
+	// TypeNakBatch aggregates multiple missing sequence numbers and optional LQR feedback (REQ-TRN-02).
+	TypeNakBatch PacketType = 0xA
+)
+
+// Context resynchronization reason codes.
+const (
+	ResyncReasonUnknownStream byte = 0x01
+	ResyncReasonEpochMismatch byte = 0x02
+	ResyncReasonDecodeError   byte = 0x03
+	ResyncReasonDeltaDesync   byte = 0x04
+	ResyncReasonALESwitch     byte = 0x05
 )
 
 // String returns the string representation of the PacketType.
@@ -61,6 +76,12 @@ func (t PacketType) String() string {
 		return "NAK"
 	case TypeLqr:
 		return "LQR"
+	case TypeCtxSync:
+		return "CTX_SYNC"
+	case TypeCtxSyncReq:
+		return "CTX_SYNC_REQ"
+	case TypeNakBatch:
+		return "NAK_BATCH"
 	default:
 		return fmt.Sprintf("UNKNOWN(0x%x)", byte(t))
 	}
@@ -71,7 +92,7 @@ type Packet struct {
 	Type     PacketType
 	StreamID uint16
 
-	// CONNECT / CONN_ERR
+	// CONNECT / CONN_ERR / CTX_SYNC
 	Addr string
 
 	// DATA
@@ -81,8 +102,15 @@ type Packet struct {
 	IsParity bool // T (3 bits): 1=DATA, 2=PARITY
 	Payload  []byte
 
-	// LQR
-	Losses byte
+	// LQR / NAK_BATCH
+	Losses  byte
+	HasLQR  bool
+	SeqNums []byte
+
+	// CTX_SYNC / CTX_SYNC_REQ
+	ContextEpoch byte
+	ContextFlags byte
+	ResyncReason byte
 }
 
 // Marshal serializes a Packet structure into a binary byte slice.
@@ -144,6 +172,54 @@ func Marshal(p *Packet) ([]byte, error) {
 		buf[5] = 0 // Reserved
 		return buf, nil
 
+	case TypeCtxSync:
+		addrBytes := []byte(p.Addr)
+		if len(addrBytes) > 255 {
+			return nil, errors.New("address string too long (max 255 bytes)")
+		}
+		buf := make([]byte, 5+len(addrBytes))
+		buf[0] = base0
+		buf[1] = base1
+		buf[2] = p.ContextEpoch
+		buf[3] = p.ContextFlags
+		//nolint:gosec
+		buf[4] = byte(len(addrBytes))
+		copy(buf[5:], addrBytes)
+		return buf, nil
+
+	case TypeCtxSyncReq:
+		buf := make([]byte, 4)
+		buf[0] = base0
+		buf[1] = base1
+		buf[2] = p.ContextEpoch
+		buf[3] = p.ResyncReason
+		return buf, nil
+
+	case TypeNakBatch:
+		if len(p.SeqNums) > 255 {
+			return nil, errors.New("too many NAK sequence numbers in batch (max 255)")
+		}
+		flags := byte(0)
+		lqrExtra := 0
+		if p.HasLQR {
+			flags |= 0x01
+			lqrExtra = 3
+		}
+		buf := make([]byte, 4+lqrExtra+len(p.SeqNums))
+		buf[0] = base0
+		buf[1] = base1
+		buf[2] = flags
+		//nolint:gosec
+		buf[3] = byte(len(p.SeqNums))
+		offset := 4
+		if p.HasLQR {
+			binary.BigEndian.PutUint16(buf[offset:offset+2], p.GroupID)
+			buf[offset+2] = p.Losses
+			offset += 3
+		}
+		copy(buf[offset:], p.SeqNums)
+		return buf, nil
+
 	default:
 		return nil, fmt.Errorf("unknown packet type %v", p.Type)
 	}
@@ -201,6 +277,47 @@ func Unmarshal(buf []byte) (*Packet, error) {
 		}
 		p.GroupID = binary.BigEndian.Uint16(buf[2:4])
 		p.Losses = buf[4]
+
+	case TypeCtxSync:
+		if len(buf) < 5 {
+			return nil, errors.New("CTX_SYNC packet too short")
+		}
+		p.ContextEpoch = buf[2]
+		p.ContextFlags = buf[3]
+		length := int(buf[4])
+		if len(buf) < 5+length {
+			return nil, errors.New("CTX_SYNC packet too short for address payload")
+		}
+		p.Addr = string(buf[5 : 5+length])
+
+	case TypeCtxSyncReq:
+		if len(buf) < 4 {
+			return nil, errors.New("CTX_SYNC_REQ packet too short")
+		}
+		p.ContextEpoch = buf[2]
+		p.ResyncReason = buf[3]
+
+	case TypeNakBatch:
+		if len(buf) < 4 {
+			return nil, errors.New("NAK_BATCH packet too short")
+		}
+		flags := buf[2]
+		count := int(buf[3])
+		offset := 4
+		if flags&0x01 != 0 {
+			if len(buf) < offset+3 {
+				return nil, errors.New("NAK_BATCH packet too short for LQR fields")
+			}
+			p.HasLQR = true
+			p.GroupID = binary.BigEndian.Uint16(buf[offset : offset+2])
+			p.Losses = buf[offset+2]
+			offset += 3
+		}
+		if len(buf) < offset+count {
+			return nil, errors.New("NAK_BATCH packet too short for sequence numbers")
+		}
+		p.SeqNums = make([]byte, count)
+		copy(p.SeqNums, buf[offset:offset+count])
 
 	default:
 		return nil, fmt.Errorf("unknown packet type %v", pType)

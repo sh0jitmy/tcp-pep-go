@@ -1,6 +1,6 @@
 GOLANG_CI_LINT_VERSION  ?= v2.11.4
 
-.PHONY: build test lintcheck vulncheck clean fmt license-add license-check
+.PHONY: build test lintcheck staticcheck vulncheck check clean fmt license-add license-check
 
 build:
 	go build -o tcp-pep-daemon cmd/main.go
@@ -37,9 +37,16 @@ license-check:
 lintcheck: fmt
 	@if ! command -v golangci-lint >/dev/null 2>&1; then \
 		echo "Installing golangci-lint..."; \
-		curl -sSfL https://raw.githubusercontent.com/golangci/golangci-lint/master/install.sh | sh -s -- -b $$(go env GOPATH)/bin v2.11.4; \
+		curl -sSfL https://raw.githubusercontent.com/golangci/golangci-lint/master/install.sh | sh -s -- -b $$(go env GOPATH)/bin $(GOLANG_CI_LINT_VERSION); \
 	fi
 	golangci-lint run ./...
+
+staticcheck:
+	@if ! command -v staticcheck >/dev/null 2>&1; then \
+		echo "Installing staticcheck..."; \
+		go install honnef.co/go/tools/cmd/staticcheck@latest; \
+	fi
+	staticcheck ./...
 
 vulncheck:
 	@if ! command -v govulncheck >/dev/null 2>&1; then \
@@ -47,6 +54,8 @@ vulncheck:
 		go install golang.org/x/vuln/cmd/govulncheck@latest; \
 	fi
 	govulncheck ./...
+
+check: license-check lintcheck staticcheck vulncheck test
 
 clean:
 	rm -f tcp-pep-daemon

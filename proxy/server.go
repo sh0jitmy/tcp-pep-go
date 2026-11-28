@@ -21,6 +21,7 @@ import (
 	"sync"
 	"time"
 
+	"tcp-pep-go/hf"
 	"tcp-pep-go/protocol"
 )
 
@@ -33,6 +34,7 @@ type ServerPEP struct {
 	fecK        int
 	fecM        int
 	idleTimeout time.Duration
+	hfEngine    *hf.Engine
 
 	udpConn *net.UDPConn
 
@@ -59,8 +61,25 @@ func NewServerPEP(ctx context.Context, listenAddr string, mtu, bandwidth, k, m i
 	}
 }
 
+// SetHFEngine attaches an HF-IP PEP Engine to this ServerPEP before Start().
+func (s *ServerPEP) SetHFEngine(engine *hf.Engine) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.hfEngine = engine
+}
+
+// GetHFEngine returns the attached HF-IP PEP Engine, or nil in legacy mode.
+func (s *ServerPEP) GetHFEngine() *hf.Engine {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.hfEngine
+}
+
 // Start launches the UDP listener socket and concurrent session handling loops.
 func (s *ServerPEP) Start() error {
+	if s.hfEngine != nil {
+		s.hfEngine.Start(s.ctx)
+	}
 	uAddr, err := net.ResolveUDPAddr("udp", s.listenAddr)
 	if err != nil {
 		return err
@@ -95,6 +114,9 @@ func (s *ServerPEP) Stop() {
 	s.mu.Unlock()
 
 	s.cancel()
+	if s.hfEngine != nil {
+		s.hfEngine.Stop()
+	}
 	if s.udpConn != nil {
 		_ = s.udpConn.Close()
 	}
@@ -128,6 +150,12 @@ func (s *ServerPEP) udpDemuxLoop() {
 			continue
 		}
 
+		if s.hfEngine != nil {
+			s.hfEngine.Metrics.HFRxFrames.Add(1)
+			//nolint:gosec
+			s.hfEngine.Metrics.HFRxBytes.Add(uint64(n))
+		}
+
 		pkt, err := protocol.Unmarshal(buf[:n])
 		if err != nil {
 			log.Printf("[Server-PEP] Failed to unmarshal UDP frame: %v", err)
@@ -139,9 +167,28 @@ func (s *ServerPEP) udpDemuxLoop() {
 		s.mu.RUnlock()
 
 		if !ok {
-			// If it's a CONNECT packet, initialize a new connection
-			if pkt.Type == protocol.TypeConnect {
+			switch pkt.Type {
+			case protocol.TypeConnect:
+				// Initialize a new connection
 				go s.handleConnect(pkt, rAddr)
+			case protocol.TypeCtxSync:
+				if s.hfEngine != nil && pkt.Addr != "" {
+					// Re-establish lost session from CTX_SYNC (REQ-TRN-04)
+					go s.handleConnectWithSync(pkt, rAddr)
+				}
+			case protocol.TypeData:
+				if s.hfEngine != nil {
+					// Unknown stream context: request resynchronization (REQ-TRN-04)
+					s.hfEngine.Contexts.MarkResyncRequested(pkt.StreamID)
+					if reqBuf, mErr := protocol.Marshal(&protocol.Packet{
+						Type:         protocol.TypeCtxSyncReq,
+						StreamID:     pkt.StreamID,
+						ContextEpoch: 0,
+						ResyncReason: protocol.ResyncReasonUnknownStream,
+					}); mErr == nil {
+						_, _ = s.udpConn.WriteToUDP(reqBuf, rAddr)
+					}
+				}
 			}
 			continue
 		}
@@ -169,8 +216,14 @@ func (s *ServerPEP) udpDemuxLoop() {
 			sess.HandleDataPacket(pkt)
 		case protocol.TypeNak:
 			sess.HandleNak(pkt)
+		case protocol.TypeNakBatch:
+			sess.HandleNakBatch(pkt)
 		case protocol.TypeLqr:
 			sess.HandleLQR(pkt)
+		case protocol.TypeCtxSyncReq:
+			sess.HandleCtxSyncReq(pkt)
+		case protocol.TypeCtxSync:
+			sess.HandleCtxSync(pkt)
 		case protocol.TypeClose:
 			sess.HandleClose()
 		case protocol.TypeReset:
@@ -184,7 +237,29 @@ func (s *ServerPEP) udpDemuxLoop() {
 }
 
 func (s *ServerPEP) handleConnect(p *protocol.Packet, clientAddr *net.UDPAddr) {
-	log.Printf("[Server-PEP] Received CONNECT for StreamID=%d, target=%s", p.StreamID, p.Addr)
+	s.handleConnectInternal(p, clientAddr, false)
+}
+
+func (s *ServerPEP) handleConnectWithSync(p *protocol.Packet, clientAddr *net.UDPAddr) {
+	s.handleConnectInternal(p, clientAddr, true)
+}
+
+func (s *ServerPEP) handleConnectInternal(p *protocol.Packet, clientAddr *net.UDPAddr, fromSync bool) {
+	log.Printf("[Server-PEP] Received %s for StreamID=%d, target=%s", p.Type, p.StreamID, p.Addr)
+
+	if s.hfEngine != nil {
+		if !s.hfEngine.TryAcquireSession() {
+			log.Printf("[Server-PEP] Max concurrent sessions reached; rejecting StreamID=%d", p.StreamID)
+			s.sendError(p.StreamID, "max sessions reached", clientAddr)
+			return
+		}
+	}
+	sessionStarted := false
+	defer func() {
+		if s.hfEngine != nil && !sessionStarted {
+			s.hfEngine.ReleaseSession()
+		}
+	}()
 
 	tcpAddr, err := net.ResolveTCPAddr("tcp", p.Addr)
 	if err != nil {
@@ -201,18 +276,43 @@ func (s *ServerPEP) handleConnect(p *protocol.Packet, clientAddr *net.UDPAddr) {
 
 	log.Printf("[Server-PEP] Connected to target %s for StreamID=%d", p.Addr, p.StreamID)
 
-	// Send CONN_ACK to client
-	ackPkt := &protocol.Packet{
-		Type:     protocol.TypeConnAck,
-		StreamID: p.StreamID,
-	}
-	ackBuf, err := protocol.Marshal(ackPkt)
-	if err == nil {
-		_, _ = s.udpConn.WriteToUDP(ackBuf, clientAddr)
+	if !fromSync {
+		// Send CONN_ACK to client
+		ackPkt := &protocol.Packet{
+			Type:     protocol.TypeConnAck,
+			StreamID: p.StreamID,
+		}
+		ackBuf, err := protocol.Marshal(ackPkt)
+		if err == nil {
+			_, _ = s.udpConn.WriteToUDP(ackBuf, clientAddr)
+		}
 	}
 
 	// Create and start session
 	sess := NewSession(s.ctx, p.StreamID, conn, clientAddr, s.udpConn, true, s.mtu, s.bandwidth, s.fecK, s.fecM)
+	if s.hfEngine != nil {
+		policy := SessionHFPolicy{
+			OrigDst:           p.Addr,
+			Priority:          hf.PriorityNormal,
+			TTL:               s.hfEngine.Config.QoS[hf.PriorityNormal].TTL,
+			Boundary:          s.hfEngine.Config.SecurityBoundary,
+			EnableCompression: s.hfEngine.Config.Compression.Enabled,
+			EnableDelta:       s.hfEngine.Config.Delta.Enabled,
+		}
+		if fromSync {
+			prio, boundary, comp, delta := hf.DecodeContextFlags(p.ContextFlags)
+			policy.Priority = prio
+			policy.TTL = s.hfEngine.Config.QoS[prio].TTL
+			policy.Boundary = boundary
+			policy.EnableCompression = comp
+			policy.EnableDelta = delta
+		}
+		sess.EnableHF(s.hfEngine, policy)
+		if fromSync {
+			sess.HandleCtxSync(p)
+		}
+	}
+	sessionStarted = true
 
 	s.mu.Lock()
 	// Clean up any stale session with the same StreamID if exists

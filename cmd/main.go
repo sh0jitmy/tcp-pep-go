@@ -25,6 +25,7 @@ import (
 	"time"
 
 	"tcp-pep-go/config"
+	"tcp-pep-go/hf"
 	"tcp-pep-go/proxy"
 )
 
@@ -48,7 +49,35 @@ func run() error {
 	httpCert := flag.String("http-cert", "", "Path to SSL certificate file for HTTPS monitoring")
 	httpKey := flag.String("http-key", "", "Path to SSL private key file for HTTPS monitoring")
 
+	// HF-IP PEP flags
+	hfEnable := flag.Bool("hf-enable", false, "Enable HF-IP PEP optimizations (coalescing, adaptive compression, delta, QoS/TTL, link/ALE control)")
+	hfBoundary := flag.String("hf-boundary", "red", "Security boundary mode: red (cleartext) or black (ciphertext bypass)")
+	hfCoalesceMs := flag.Int("hf-coalesce-ms", 60, "HF payload coalescing max hold time in ms (0 to disable)")
+	hfCompress := flag.Bool("hf-compress", true, "Enable adaptive payload compression in HF mode")
+	hfDelta := flag.Bool("hf-delta", true, "Enable stateful delta transfer in HF mode")
+	hfCache := flag.Bool("hf-cache", false, "Enable client-side local surrogate cache in HF mode")
+	hfHalfDuplex := flag.Bool("hf-half-duplex", false, "Enable half-duplex TX opportunity scheduling in HF mode")
+	maxSessions := flag.Int("max-sessions", 64, "Maximum concurrent PEP sessions in HF mode")
+	maxBufferBytes := flag.Int64("max-buffer-bytes", 2*1024*1024, "Maximum total HF queue buffer bytes")
+
 	flag.Parse()
+
+	var hfEngine *hf.Engine
+	if *hfEnable {
+		hfCfg := hf.DefaultConfig()
+		hfCfg.SecurityBoundary = hf.ParseSecurityBoundary(*hfBoundary)
+		hfCfg.Coalesce.Enabled = *hfCoalesceMs > 0
+		hfCfg.Coalesce.MaxHoldTime = time.Duration(*hfCoalesceMs) * time.Millisecond
+		hfCfg.Compression.Enabled = *hfCompress
+		hfCfg.Delta.Enabled = *hfDelta
+		hfCfg.Cache.Enabled = *hfCache
+		hfCfg.Link.InitialBps = *bandwidth
+		hfCfg.Link.HalfDuplex = *hfHalfDuplex
+		hfCfg.Link.MTU = *mtu
+		hfCfg.Resources.MaxSessions = *maxSessions
+		hfCfg.Resources.MaxTotalBufferBytes = *maxBufferBytes
+		hfEngine = hf.NewEngine(hfCfg)
+	}
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -73,6 +102,9 @@ func run() error {
 		log.Printf("[PEP Main] Loaded routing config from %s", *routesPath)
 
 		clientPEP = proxy.NewClientPEP(ctx, *listenAddr, router, *mtu, *bandwidth, *fecK, *fecM, idleTimeout)
+		if hfEngine != nil {
+			clientPEP.SetHFEngine(hfEngine)
+		}
 		if err := clientPEP.Start(); err != nil {
 			return fmt.Errorf("client-PEP start failed: %w", err)
 		}
@@ -80,6 +112,9 @@ func run() error {
 
 	case "server":
 		serverPEP = proxy.NewServerPEP(ctx, *listenAddr, *mtu, *bandwidth, *fecK, *fecM, idleTimeout)
+		if hfEngine != nil {
+			serverPEP.SetHFEngine(hfEngine)
+		}
 		if err := serverPEP.Start(); err != nil {
 			return fmt.Errorf("server-PEP start failed: %w", err)
 		}
