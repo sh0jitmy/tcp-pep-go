@@ -24,6 +24,7 @@ import (
 	"time"
 
 	"tcp-pep-go/config"
+	"tcp-pep-go/hf"
 	"tcp-pep-go/protocol"
 )
 
@@ -37,6 +38,7 @@ type ClientPEP struct {
 	fecK        int
 	fecM        int
 	idleTimeout time.Duration
+	hfEngine    *hf.Engine
 
 	tcpListener *net.TCPListener
 	udpConn     *net.UDPConn
@@ -70,9 +72,26 @@ func NewClientPEP(ctx context.Context, listenAddr string, router *config.Router,
 	}
 }
 
+// SetHFEngine attaches an HF-IP PEP Engine to this ClientPEP before Start().
+func (c *ClientPEP) SetHFEngine(engine *hf.Engine) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.hfEngine = engine
+}
+
+// GetHFEngine returns the attached HF-IP PEP Engine, or nil in legacy mode.
+func (c *ClientPEP) GetHFEngine() *hf.Engine {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.hfEngine
+}
+
 // Start launches the transparent proxy TCP listener, UDP packet socket,
 // and the concurrent demux and connection clean-up routines.
 func (c *ClientPEP) Start() error {
+	if c.hfEngine != nil {
+		c.hfEngine.Start(c.ctx)
+	}
 	// Listen on TCP transparent proxy port
 	lAddr, err := net.ResolveTCPAddr("tcp", c.listenAddr)
 	if err != nil {
@@ -125,6 +144,9 @@ func (c *ClientPEP) Stop() {
 	c.mu.Unlock()
 
 	c.cancel()
+	if c.hfEngine != nil {
+		c.hfEngine.Stop()
+	}
 	if c.tcpListener != nil {
 		_ = c.tcpListener.Close()
 	}
@@ -188,17 +210,19 @@ func (c *ClientPEP) handleTCPConn(conn *net.TCPConn) {
 		return
 	}
 
-	// 2. Resolve Server-PEP address using router
+	// 2. Resolve Server-PEP address and route policy using router
 	c.mu.RLock()
 	router := c.router
+	hfEngine := c.hfEngine
 	c.mu.RUnlock()
 
-	serverPEPStr, err := router.Lookup(origDst)
+	routeRule, err := router.LookupRule(origDst)
 	if err != nil {
 		log.Printf("[Client-PEP] Routing failed for original destination %s: %v", origDst, err)
 		_ = conn.Close()
 		return
 	}
+	serverPEPStr := routeRule.ServerPEP
 
 	serverPEPAddr, err := net.ResolveUDPAddr("udp", serverPEPStr)
 	if err != nil {
@@ -206,6 +230,21 @@ func (c *ClientPEP) handleTCPConn(conn *net.TCPConn) {
 		_ = conn.Close()
 		return
 	}
+
+	// Enforce concurrent session limit (REQ-RES-01)
+	if hfEngine != nil {
+		if !hfEngine.TryAcquireSession() {
+			log.Printf("[Client-PEP] Max concurrent sessions reached; rejecting connection to %s", origDst)
+			_ = conn.Close()
+			return
+		}
+	}
+	sessionStarted := false
+	defer func() {
+		if hfEngine != nil && !sessionStarted {
+			hfEngine.ReleaseSession()
+		}
+	}()
 
 	// 3. Allocate Stream ID
 	streamID, err := c.getNextStreamID()
@@ -260,7 +299,11 @@ func (c *ClientPEP) handleTCPConn(conn *net.TCPConn) {
 			goto handshakeSucceeded
 
 		case <-ticker.C:
-			// Retransmit CONNECT
+			// Retransmit CONNECT unless lower-layer link is paused (REQ-LNK-02..04)
+			if hfEngine != nil && hfEngine.Link.ShouldSuppressRetransmission() {
+				hfEngine.Metrics.ARQRetransSuppressed.Add(1)
+				continue
+			}
 			_, _ = c.udpConn.WriteTo(buf, serverPEPAddr)
 
 		case <-handshakeTimeout:
@@ -277,12 +320,64 @@ handshakeSucceeded:
 
 	// 7. Handshake succeeded, instantiate session
 	sess := NewSession(c.ctx, streamID, conn, serverPEPAddr, c.udpConn, false, c.mtu, c.bandwidth, c.fecK, c.fecM)
+	if hfEngine != nil {
+		policy := buildSessionPolicy(origDst, routeRule, hfEngine.Config)
+		sess.EnableHF(hfEngine, policy)
+		// Synchronize stream context policy with Server-PEP (REQ-TRN-03)
+		if entry, ok := hfEngine.Contexts.Get(streamID); ok {
+			sess.sendPacketDirect(&protocol.Packet{
+				Type:         protocol.TypeCtxSync,
+				StreamID:     streamID,
+				ContextEpoch: entry.Epoch,
+				ContextFlags: entry.EncodeFlags(),
+				Addr:         entry.OrigDst,
+			})
+		}
+	}
+	sessionStarted = true
 
 	c.mu.Lock()
 	c.sessions[streamID] = sess
 	c.mu.Unlock()
 
 	sess.Start()
+}
+
+func buildSessionPolicy(origDst string, rule config.RouteConfig, cfg hf.Config) SessionHFPolicy {
+	prio := hf.PriorityNormal
+	if rule.Priority != "" {
+		prio = hf.ParsePriority(rule.Priority)
+	}
+	ttl := cfg.QoS[prio].TTL
+	if rule.TTL != "" {
+		if parsed, err := time.ParseDuration(rule.TTL); err == nil && parsed > 0 {
+			ttl = parsed
+		}
+	}
+	boundary := cfg.SecurityBoundary
+	if rule.SecurityBoundary != "" {
+		boundary = hf.ParseSecurityBoundary(rule.SecurityBoundary)
+	}
+	enableComp := cfg.Compression.Enabled && !rule.DisableCompression
+	enableDelta := cfg.Delta.Enabled
+	if rule.EnableDelta {
+		enableDelta = true
+	}
+	cacheTTL := cfg.Cache.DefaultTTL
+	if rule.CacheTTL != "" {
+		if parsed, err := time.ParseDuration(rule.CacheTTL); err == nil && parsed > 0 {
+			cacheTTL = parsed
+		}
+	}
+	return SessionHFPolicy{
+		OrigDst:           origDst,
+		Priority:          prio,
+		TTL:               ttl,
+		Boundary:          boundary,
+		EnableCompression: enableComp,
+		EnableDelta:       enableDelta,
+		CacheTTL:          cacheTTL,
+	}
 }
 
 func (c *ClientPEP) udpDemuxLoop() {
@@ -294,7 +389,7 @@ func (c *ClientPEP) udpDemuxLoop() {
 		default:
 		}
 
-		n, _, err := c.udpConn.ReadFrom(buf)
+		n, rAddr, err := c.udpConn.ReadFrom(buf)
 		if err != nil {
 			c.mu.RLock()
 			stopped := c.stopped
@@ -304,6 +399,12 @@ func (c *ClientPEP) udpDemuxLoop() {
 			}
 			log.Printf("[Client-PEP] UDP read error: %v", err)
 			continue
+		}
+
+		if c.hfEngine != nil {
+			c.hfEngine.Metrics.HFRxFrames.Add(1)
+			//nolint:gosec
+			c.hfEngine.Metrics.HFRxBytes.Add(uint64(n))
 		}
 
 		pkt, err := protocol.Unmarshal(buf[:n])
@@ -334,7 +435,17 @@ func (c *ClientPEP) udpDemuxLoop() {
 		c.mu.RUnlock()
 
 		if !ok {
-			// Skip or send reset for unknown streams
+			if c.hfEngine != nil && pkt.Type == protocol.TypeData {
+				c.hfEngine.Contexts.MarkResyncRequested(pkt.StreamID)
+				if reqBuf, mErr := protocol.Marshal(&protocol.Packet{
+					Type:         protocol.TypeCtxSyncReq,
+					StreamID:     pkt.StreamID,
+					ContextEpoch: 0,
+					ResyncReason: protocol.ResyncReasonUnknownStream,
+				}); mErr == nil {
+					_, _ = c.udpConn.WriteTo(reqBuf, rAddr)
+				}
+			}
 			continue
 		}
 
@@ -346,8 +457,14 @@ func (c *ClientPEP) udpDemuxLoop() {
 			sess.HandleDataPacket(pkt)
 		case protocol.TypeNak:
 			sess.HandleNak(pkt)
+		case protocol.TypeNakBatch:
+			sess.HandleNakBatch(pkt)
 		case protocol.TypeLqr:
 			sess.HandleLQR(pkt)
+		case protocol.TypeCtxSyncReq:
+			sess.HandleCtxSyncReq(pkt)
+		case protocol.TypeCtxSync:
+			sess.HandleCtxSync(pkt)
 		case protocol.TypeClose:
 			sess.HandleClose()
 		case protocol.TypeReset:

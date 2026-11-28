@@ -25,10 +25,17 @@ import (
 )
 
 // RouteConfig represents a routing rule mapping an original destination address
-// (either a host IP, IP:port, or CIDR block) to a corresponding Server-PEP UDP address.
+// (either a host IP, IP:port, or CIDR block) to a corresponding Server-PEP UDP address,
+// with optional HF-IP PEP per-route QoS, TTL, security boundary, and optimization policies.
 type RouteConfig struct {
-	OriginalDst string `yaml:"original_dst"`
-	ServerPEP   string `yaml:"server_pep"`
+	OriginalDst        string `yaml:"original_dst"`
+	ServerPEP          string `yaml:"server_pep"`
+	Priority           string `yaml:"priority,omitempty"`            // "control", "position", "normal", "bulk"
+	TTL                string `yaml:"ttl,omitempty"`                 // Go duration string, e.g. "5s"
+	SecurityBoundary   string `yaml:"security_boundary,omitempty"`   // "red" or "black"
+	DisableCompression bool   `yaml:"disable_compression,omitempty"` // true to bypass compression
+	EnableDelta        bool   `yaml:"enable_delta,omitempty"`        // true to enable delta transfer
+	CacheTTL           string `yaml:"cache_ttl,omitempty"`           // Go duration string for local proxy cache
 }
 
 // Config represents the top-level YAML configuration structure containing route definitions.
@@ -37,14 +44,14 @@ type Config struct {
 }
 
 type subnetRoute struct {
-	ipNet     *net.IPNet
-	serverPEP string
+	ipNet *net.IPNet
+	rule  RouteConfig
 }
 
 // Router maintains the matching tables (exact matches and subnet matches) for routing decisions.
 type Router struct {
 	mu           sync.RWMutex
-	exactMatches map[string]string
+	exactMatches map[string]RouteConfig
 	subnets      []subnetRoute
 }
 
@@ -63,7 +70,7 @@ func LoadConfig(path string) (*Router, error) {
 	}
 
 	router := &Router{
-		exactMatches: make(map[string]string),
+		exactMatches: make(map[string]RouteConfig),
 	}
 
 	for _, r := range cfg.Routes {
@@ -73,33 +80,33 @@ func LoadConfig(path string) (*Router, error) {
 				return nil, fmt.Errorf("invalid CIDR route %s: %w", r.OriginalDst, err)
 			}
 			router.subnets = append(router.subnets, subnetRoute{
-				ipNet:     ipNet,
-				serverPEP: r.ServerPEP,
+				ipNet: ipNet,
+				rule:  r,
 			})
 		} else {
-			router.exactMatches[r.OriginalDst] = r.ServerPEP
+			router.exactMatches[r.OriginalDst] = r
 		}
 	}
 
 	return router, nil
 }
 
-// Lookup queries the routing tables for the given destination address (host:port or host)
-// and returns the target Server-PEP UDP address. Returns an error if no match is found.
-func (r *Router) Lookup(destAddr string) (string, error) {
+// LookupRule queries the routing tables for the given destination address (host:port or host)
+// and returns the full matched RouteConfig. Returns an error if no match is found.
+func (r *Router) LookupRule(destAddr string) (RouteConfig, error) {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 
 	// 1. Exact match (host:port or host)
-	if pep, ok := r.exactMatches[destAddr]; ok {
-		return pep, nil
+	if rule, ok := r.exactMatches[destAddr]; ok {
+		return rule, nil
 	}
 
 	// Try splitting host and port
 	host, _, err := net.SplitHostPort(destAddr)
 	if err == nil {
-		if pep, ok := r.exactMatches[host]; ok {
-			return pep, nil
+		if rule, ok := r.exactMatches[host]; ok {
+			return rule, nil
 		}
 	} else {
 		host = destAddr
@@ -110,10 +117,20 @@ func (r *Router) Lookup(destAddr string) (string, error) {
 	if ip != nil {
 		for _, subnet := range r.subnets {
 			if subnet.ipNet.Contains(ip) {
-				return subnet.serverPEP, nil
+				return subnet.rule, nil
 			}
 		}
 	}
 
-	return "", fmt.Errorf("no route found for destination %s", destAddr)
+	return RouteConfig{}, fmt.Errorf("no route found for destination %s", destAddr)
+}
+
+// Lookup queries the routing tables for the given destination address (host:port or host)
+// and returns the target Server-PEP UDP address. Returns an error if no match is found.
+func (r *Router) Lookup(destAddr string) (string, error) {
+	rule, err := r.LookupRule(destAddr)
+	if err != nil {
+		return "", err
+	}
+	return rule.ServerPEP, nil
 }

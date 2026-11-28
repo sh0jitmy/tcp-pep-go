@@ -113,6 +113,15 @@ func (s *RedisServer) handleCommand(conn redcon.Conn, cmd redcon.Command) {
 		if matchPattern(pattern, activeStreamsKey) {
 			keys = append(keys, activeStreamsKey)
 		}
+		hfMetricsKey := "tcp-pep:hf_metrics"
+		if matchPattern(pattern, hfMetricsKey) {
+			for _, pep := range s.peps {
+				if provider, ok := pep.(HFEngineProvider); ok && provider.GetHFEngine() != nil {
+					keys = append(keys, hfMetricsKey)
+					break
+				}
+			}
+		}
 
 		for _, pep := range s.peps {
 			for id := range pep.GetSessions() {
@@ -157,6 +166,39 @@ func (s *RedisServer) handleCommand(conn redcon.Conn, cmd redcon.Command) {
 			return
 		}
 		key := string(cmd.Args[1])
+		if key == "tcp-pep:hf_metrics" {
+			for _, pep := range s.peps {
+				if provider, ok := pep.(HFEngineProvider); ok {
+					if eng := provider.GetHFEngine(); eng != nil {
+						snap := eng.Metrics.Snapshot()
+						pairs := [][2]string{
+							{"input_bytes", strconv.FormatUint(snap.InputBytes, 10)},
+							{"hf_tx_bytes", strconv.FormatUint(snap.HFTxBytes, 10)},
+							{"bandwidth_reduction_ratio", fmt.Sprintf("%.4f", snap.BandwidthReductionRatio)},
+							{"coalescing_ratio", fmt.Sprintf("%.4f", snap.CoalescingRatio)},
+							{"ttl_dropped_packets", strconv.FormatUint(snap.TTLDroppedPackets, 10)},
+							{"overflow_dropped_packets", strconv.FormatUint(snap.OverflowDroppedPackets, 10)},
+							{"preemption_count", strconv.FormatUint(snap.PreemptionCount, 10)},
+							{"arq_state_transitions", strconv.FormatUint(snap.ARQStateTransitions, 10)},
+							{"ale_state_transitions", strconv.FormatUint(snap.ALEStateTransitions, 10)},
+							{"context_resync_requests", strconv.FormatUint(snap.ContextResyncRequests, 10)},
+							{"context_resync_complete", strconv.FormatUint(snap.ContextResyncComplete, 10)},
+							{"ack_suppressed_count", strconv.FormatUint(snap.AckSuppressedCount, 10)},
+							{"encryption_bypass_count", strconv.FormatUint(snap.EncryptionBypassCount, 10)},
+							{"cache_hits", strconv.FormatUint(snap.CacheHits, 10)},
+						}
+						conn.WriteArray(len(pairs) * 2)
+						for _, kv := range pairs {
+							conn.WriteBulkString(kv[0])
+							conn.WriteBulkString(kv[1])
+						}
+						return
+					}
+				}
+			}
+			conn.WriteArray(0)
+			return
+		}
 		if !strings.HasPrefix(key, "tcp-pep:session:") {
 			conn.WriteArray(0)
 			return

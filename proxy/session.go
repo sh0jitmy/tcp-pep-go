@@ -26,9 +26,21 @@ import (
 	"time"
 
 	"tcp-pep-go/fec"
+	"tcp-pep-go/hf"
 	"tcp-pep-go/protocol"
 	"tcp-pep-go/shaper"
 )
+
+// SessionHFPolicy holds per-session HF optimization, QoS, TTL, and security policies.
+type SessionHFPolicy struct {
+	OrigDst           string
+	Priority          hf.Priority
+	TTL               time.Duration
+	Boundary          hf.SecurityBoundary
+	EnableCompression bool
+	EnableDelta       bool
+	CacheTTL          time.Duration
+}
 
 const (
 	BlockFlushTimeout = 50 * time.Millisecond
@@ -90,7 +102,7 @@ type Session struct {
 	closeRecv     bool
 
 	// Receiver State (UDP -> TCP)
-	muRecv       sync.Mutex
+	muRecv       *sync.Mutex
 	nextWriteGrp uint16
 	rxBlocks     map[uint16]*RxBlock
 	writeCond    *sync.Cond
@@ -102,6 +114,15 @@ type Session struct {
 	ctx        context.Context
 	cancel     context.CancelFunc
 	lastActive int64
+	closeOnce  sync.Once
+
+	// Optional HF-IP PEP Engine integration (nil in legacy mode)
+	hfEngine     *hf.Engine
+	hfPolicy     SessionHFPolicy
+	hfCoalescer  *hf.Coalescer
+	hfPipeline   *hf.StreamPipeline
+	muCacheReq   sync.Mutex
+	lastCacheReq []byte
 
 	// Statistics
 	txBytes           uint64
@@ -114,8 +135,30 @@ type Session struct {
 
 // NewSession instantiates a new Session for tracking and pacing data transfer on a stream.
 func NewSession(ctx context.Context, streamID uint16, conn *net.TCPConn, pepAddr *net.UDPAddr, udpConn *net.UDPConn, isServer bool, mtu, bandwidth, k, m int) *Session {
+	// Dynamic calculation of LQRTimeout based on Bandwidth if available.
+	// 1 packet size ~ LinkMTU bytes.
+	// blockDuration = (K + M) * LinkMTU * 8 / Bandwidth seconds.
+	lqrTimeoutDur := 50 * time.Millisecond
+	if bandwidth > 0 {
+		pktBits := float64(mtu * 8)
+		blockSec := (float64(k+m) * pktBits) / float64(bandwidth)
+		lqrTimeoutDur = time.Duration(blockSec*1000)*time.Millisecond + 50*time.Millisecond
+		if lqrTimeoutDur < 50*time.Millisecond {
+			lqrTimeoutDur = 50 * time.Millisecond
+		}
+	}
+
+	burstSize := k + m
+	// Burst interval corresponding to sending K+M packets
+	var burstInterval time.Duration
+	if bandwidth > 0 {
+		burstInterval = time.Duration(float64(k+m)*float64(mtu)*8/float64(bandwidth)*1000) * time.Millisecond
+	}
+
+	muRecv := &sync.Mutex{}
+	// #nosec G118 -- cancel is stored on Session and called in Session.Close()
 	subCtx, cancel := context.WithCancel(ctx)
-	s := &Session{
+	return &Session{
 		StreamID:      streamID,
 		Conn:          conn,
 		PEPAddr:       pepAddr,
@@ -125,50 +168,72 @@ func NewSession(ctx context.Context, streamID uint16, conn *net.TCPConn, pepAddr
 		Bandwidth:     bandwidth,
 		FEC_K:         k,
 		FEC_M:         m,
-		curM:          m,                     // Start with max parity
-		LQRTimeoutDur: 50 * time.Millisecond, // Will be updated dynamically based on bandwidth
+		curM:          m, // Start with max parity
+		LQRTimeoutDur: lqrTimeoutDur,
 		NAKDelayDur:   50 * time.Millisecond,
+		Shaper:        shaper.NewShaper(burstSize, burstInterval),
 		FEC:           fec.NewFEC(),
 		txBlocks:      make(map[uint16]*TxBlock),
 		harqCache:     make(map[byte]*protocol.Packet),
+		muRecv:        muRecv,
 		rxBlocks:      make(map[uint16]*RxBlock),
+		writeCond:     sync.NewCond(muRecv),
 		lastActive:    time.Now().UnixNano(),
 		ctx:           subCtx,
 		cancel:        cancel,
 	}
+}
 
-	// Dynamic calculation of LQRTimeout based on Bandwidth if available.
-	// 1 packet size ~ LinkMTU bytes.
-	// blockDuration = (K + M) * LinkMTU * 8 / Bandwidth seconds.
-	if bandwidth > 0 {
-		pktBits := float64(mtu * 8)
-		blockSec := (float64(k+m) * pktBits) / float64(bandwidth)
-		s.LQRTimeoutDur = time.Duration(blockSec*1000)*time.Millisecond + 50*time.Millisecond
-		if s.LQRTimeoutDur < 50*time.Millisecond {
-			s.LQRTimeoutDur = 50 * time.Millisecond
+// EnableHF attaches an HF-IP PEP engine and per-session policy to this Session before Start().
+func (s *Session) EnableHF(engine *hf.Engine, policy SessionHFPolicy) {
+	if engine == nil {
+		return
+	}
+	s.hfEngine = engine
+	s.hfPolicy = policy
+
+	// Register initial header/session context (REQ-TRN-03)
+	engine.Contexts.Register(hf.ContextEntry{
+		StreamID:          s.StreamID,
+		Epoch:             1,
+		OrigDst:           policy.OrigDst,
+		Priority:          policy.Priority,
+		Boundary:          policy.Boundary,
+		EnableCompression: policy.EnableCompression,
+		EnableDelta:       policy.EnableDelta,
+	})
+
+	s.hfPipeline = hf.NewStreamPipeline(
+		s.StreamID,
+		engine.Config,
+		policy.Boundary,
+		policy.EnableCompression,
+		policy.EnableDelta,
+		engine.Compressor,
+		engine.Contexts,
+		engine.Metrics,
+	)
+
+	if engine.Config.Coalesce.Enabled {
+		coalesceCfg := engine.Config.Coalesce
+		// Cap coalesce size to fit safely inside link MTU minus protocol/UDP/IP overhead.
+		maxSafe := s.LinkMTU - 44
+		if maxSafe > 64 && (coalesceCfg.MaxBytes <= 0 || coalesceCfg.MaxBytes > maxSafe) {
+			coalesceCfg.MaxBytes = maxSafe
 		}
+		s.hfCoalescer = hf.NewCoalescer(coalesceCfg, engine.Metrics, func(batch hf.CoalescedBatch) {
+			s.submitHFBatch(batch)
+		})
 	}
-
-	burstSize := k + m
-	// Burst interval corresponding to sending K+M packets
-	var burstInterval time.Duration
-	if bandwidth > 0 {
-		burstInterval = time.Duration(float64(k+m)*float64(mtu)*8/float64(bandwidth)*1000) * time.Millisecond
-	} else {
-		burstInterval = 0
-	}
-
-	s.Shaper = shaper.NewShaper(burstSize, burstInterval)
-	s.writeCond = sync.NewCond(&s.muRecv)
-
-	return s
 }
 
 // Start kicks off concurrent goroutines for traffic shaping pacing,
 // TCP packet reading, and TCP packet writing.
 func (s *Session) Start() {
-	// Start Shaper run loop
-	go s.Shaper.Run(s.ctx, s.sendRawUDP)
+	// Start Shaper run loop only in legacy mode (HF mode uses the shared priority scheduler)
+	if s.hfEngine == nil {
+		go s.Shaper.Run(s.ctx, s.sendRawUDP)
+	}
 
 	// Start TCP Read Loop (TCP -> UDP)
 	go s.readTCPRun()
@@ -205,18 +270,28 @@ func (s *Session) Start() {
 // and releases all session timers.
 func (s *Session) Close() {
 	s.cancel()
-	s.Shaper.Stop()
-	_ = s.Conn.Close()
+	s.closeOnce.Do(func() {
+		if s.hfCoalescer != nil {
+			s.hfCoalescer.Close()
+		}
+		s.Shaper.Stop()
+		_ = s.Conn.Close()
 
-	s.muSend.Lock()
-	if s.blockTimer != nil {
-		s.blockTimer.Stop()
-	}
-	s.muSend.Unlock()
+		s.muSend.Lock()
+		if s.blockTimer != nil {
+			s.blockTimer.Stop()
+		}
+		s.muSend.Unlock()
 
-	s.muRecv.Lock()
-	s.writeCond.Broadcast()
-	s.muRecv.Unlock()
+		s.muRecv.Lock()
+		s.writeCond.Broadcast()
+		s.muRecv.Unlock()
+
+		if s.hfEngine != nil {
+			s.hfEngine.Contexts.Delete(s.StreamID)
+			s.hfEngine.ReleaseSession()
+		}
+	})
 }
 
 func (s *Session) updateLastActive() {
@@ -244,7 +319,72 @@ func (s *Session) sendPacketDirect(p *protocol.Packet) {
 		log.Printf("[Stream %d] Marshal error: %v", s.StreamID, err)
 		return
 	}
+	if s.hfEngine != nil {
+		s.hfEngine.Scheduler.Enqueue(&hf.QueuedFrame{
+			StreamID: s.StreamID,
+			Priority: hf.PriorityControlEmergency,
+			Data:     buf,
+			SendFn:   s.sendRawUDP,
+		})
+		return
+	}
 	_ = s.sendRawUDP(buf)
+}
+
+func (s *Session) enqueueDataPackets(packets [][]byte, isRetrans bool) {
+	if s.hfEngine == nil {
+		s.Shaper.EnqueueMany(packets)
+		return
+	}
+	now := time.Now()
+	var deadline time.Time
+	if s.hfPolicy.TTL > 0 {
+		deadline = now.Add(s.hfPolicy.TTL)
+	}
+	for _, buf := range packets {
+		s.hfEngine.Scheduler.Enqueue(&hf.QueuedFrame{
+			StreamID:   s.StreamID,
+			Priority:   s.hfPolicy.Priority,
+			Data:       buf,
+			EnqueuedAt: now,
+			Deadline:   deadline,
+			IsRetrans:  isRetrans,
+			SendFn:     s.sendRawUDP,
+		})
+	}
+}
+
+func (s *Session) currentQueueLen() int {
+	if s.hfEngine != nil {
+		return s.hfEngine.Scheduler.StreamQueueLen(s.StreamID)
+	}
+	return s.Shaper.QueueLen()
+}
+
+func (s *Session) submitHFBatch(batch hf.CoalescedBatch) {
+	encoded := s.hfPipeline.Encode(batch.Payload, batch.Coalesced)
+	s.submitEncodedPayload(encoded)
+}
+
+func (s *Session) submitEncodedPayload(data []byte) {
+	pktPayload := make([]byte, 2+len(data))
+	//nolint:gosec
+	binary.BigEndian.PutUint16(pktPayload[0:2], uint16(len(data)))
+	copy(pktPayload[2:], data)
+
+	s.muSend.Lock()
+	s.pendingData = append(s.pendingData, pktPayload)
+	if len(s.pendingData) == 1 && s.FEC_K > 1 {
+		s.blockTimer = time.AfterFunc(BlockFlushTimeout, s.flushPendingBlock)
+	}
+	if len(s.pendingData) >= s.FEC_K {
+		if s.blockTimer != nil {
+			s.blockTimer.Stop()
+			s.blockTimer = nil
+		}
+		s.flushPendingBlockLocked()
+	}
+	s.muSend.Unlock()
 }
 
 func (s *Session) readTCPRun() {
@@ -260,6 +400,11 @@ func (s *Session) readTCPRun() {
 		default:
 		}
 
+		// Flush coalescer before flushing pending FEC block
+		if s.hfCoalescer != nil {
+			s.hfCoalescer.Flush()
+		}
+
 		// Flush remaining pending data
 		s.muSend.Lock()
 		if len(s.pendingData) > 0 {
@@ -267,8 +412,8 @@ func (s *Session) readTCPRun() {
 		}
 		s.muSend.Unlock()
 
-		// Wait for shaper queue to be empty
-		for s.Shaper.QueueLen() > 0 {
+		// Wait for shaper/scheduler queue to be empty
+		for s.currentQueueLen() > 0 {
 			select {
 			case <-s.ctx.Done():
 				return
@@ -277,26 +422,29 @@ func (s *Session) readTCPRun() {
 		}
 
 		// Wait for all sent blocks to be acknowledged by LQR from the receiver
-		// Max timeout 3 seconds to avoid blocking indefinitely if LQR is lost
-		lqrWaitStart := time.Now()
-		for time.Since(lqrWaitStart) < 3*time.Second {
-			s.muSend.Lock()
-			allAcked := true
-			for _, block := range s.txBlocks {
-				if !block.LQRRecved {
-					allAcked = false
+		// Skip waiting if standalone ACKs/LQRs are suppressed in HF mode with M=0.
+		waitForLQR := s.hfEngine == nil || !s.hfEngine.Config.ACK.SuppressStandalone || s.FEC_M > 0
+		if waitForLQR {
+			lqrWaitStart := time.Now()
+			for time.Since(lqrWaitStart) < 3*time.Second {
+				s.muSend.Lock()
+				allAcked := true
+				for _, block := range s.txBlocks {
+					if !block.LQRRecved {
+						allAcked = false
+						break
+					}
+				}
+				s.muSend.Unlock()
+
+				if allAcked {
 					break
 				}
-			}
-			s.muSend.Unlock()
-
-			if allAcked {
-				break
-			}
-			select {
-			case <-s.ctx.Done():
-				return
-			case <-time.After(20 * time.Millisecond):
+				select {
+				case <-s.ctx.Done():
+					return
+				case <-time.After(20 * time.Millisecond):
+				}
 			}
 		}
 
@@ -360,7 +508,7 @@ func (s *Session) readTCPRun() {
 		}
 
 		// Apply backpressure to prevent shaper queue bloat and spurious NAKs
-		for s.Shaper.QueueLen() > 10 {
+		for s.currentQueueLen() > 10 {
 			select {
 			case <-s.ctx.Done():
 				return
@@ -371,26 +519,48 @@ func (s *Session) readTCPRun() {
 		n, err := s.Conn.Read(buf)
 		if n > 0 {
 			s.updateLastActive()
-			// Prepare packet data with 2-byte length header
-			pktPayload := make([]byte, 2+n)
-			//nolint:gosec
-			binary.BigEndian.PutUint16(pktPayload[0:2], uint16(n))
-			copy(pktPayload[2:], buf[:n])
+			raw := buf[:n]
 
-			s.muSend.Lock()
-			s.pendingData = append(s.pendingData, pktPayload)
-			if len(s.pendingData) == 1 {
-				// Start timer to flush block
-				s.blockTimer = time.AfterFunc(BlockFlushTimeout, s.flushPendingBlock)
-			}
-			if len(s.pendingData) >= s.FEC_K {
-				if s.blockTimer != nil {
-					s.blockTimer.Stop()
-					s.blockTimer = nil
+			if s.hfEngine != nil {
+				// Record northbound input metrics (REQ-OBS-01)
+				s.hfEngine.Metrics.InputBytes.Add(uint64(n))
+				s.hfEngine.Metrics.InputPackets.Add(1)
+
+				// Client-side local proxy cache / surrogate response (REQ-PLD-04 & REQ-SEC-01)
+				if !s.IsServer && s.hfEngine.Config.Cache.Enabled {
+					bypass, _ := hf.ShouldBypassInspection(
+						s.hfEngine.Config.SecurityBoundary,
+						s.hfPolicy.Boundary,
+						s.hfEngine.Config.AutoDetectEncrypted,
+						s.hfEngine.Config.EntropyThreshold,
+						raw,
+					)
+					if cachedResp, hit := s.hfEngine.Cache.Lookup(s.hfPolicy.OrigDst, raw, bypass, time.Now()); hit {
+						_, _ = s.Conn.Write(cachedResp)
+						continue
+					}
+					if !bypass {
+						reqCopy := make([]byte, len(raw))
+						copy(reqCopy, raw)
+						s.muCacheReq.Lock()
+						s.lastCacheReq = reqCopy
+						s.muCacheReq.Unlock()
+					}
 				}
-				s.flushPendingBlockLocked()
+
+				if s.hfCoalescer != nil {
+					s.hfCoalescer.Add(raw)
+				} else {
+					s.submitHFBatch(hf.CoalescedBatch{
+						Payload:     raw,
+						RecordCount: 1,
+						Coalesced:   false,
+					})
+				}
+			} else {
+				// Legacy mode: Prepare packet data with 2-byte length header
+				s.submitEncodedPayload(raw)
 			}
-			s.muSend.Unlock()
 		}
 
 		if err != nil {
@@ -491,8 +661,8 @@ func (s *Session) flushPendingBlockLocked() {
 		M:       curM,
 	}
 
-	// Enqueue packets into the shaper
-	s.Shaper.EnqueueMany(packetsToSend)
+	// Enqueue packets into the shaper or shared HF scheduler
+	s.enqueueDataPackets(packetsToSend, false)
 
 	// Clear pending data buffer
 	s.pendingData = nil
@@ -632,6 +802,19 @@ func (s *Session) tryDecodeBlock(rxBlock *RxBlock) {
 }
 
 func (s *Session) handleLQRTimeout(grpID uint16) {
+	// Pause timer firing during Half-Duplex RX/Turnaround or ALE channel switching (REQ-LNK-03/04)
+	if s.hfEngine != nil && s.hfEngine.Link.IsTimerPaused() {
+		select {
+		case <-s.ctx.Done():
+			return
+		default:
+			time.AfterFunc(s.LQRTimeoutDur, func() {
+				s.handleLQRTimeout(grpID)
+			})
+			return
+		}
+	}
+
 	s.muRecv.Lock()
 	rxBlock, ok := s.rxBlocks[grpID]
 	if !ok || rxBlock.LQRReported {
@@ -662,15 +845,53 @@ func (s *Session) handleLQRTimeout(grpID uint16) {
 		losses = 255
 	}
 
+	missingSeqs := make([]byte, 0)
+	if rxBlock.ReceivedCnt < rxBlock.K {
+		for i := 0; i < rxBlock.K; i++ {
+			if rxBlock.Packets[i] == nil {
+				missingSeqs = append(missingSeqs, rxBlock.SeqNums[i])
+			}
+		}
+	}
+
 	s.muRecv.Unlock()
 
-	// Send LQR packet back
-	s.sendPacketDirect(&protocol.Packet{
-		Type:     protocol.TypeLqr,
-		StreamID: s.StreamID,
-		GroupID:  grpID,
-		Losses:   byte(losses),
-	})
+	// HF ACK suppression & NAK batching (REQ-TRN-02)
+	if s.hfEngine != nil && s.hfEngine.Config.ACK.SuppressStandalone {
+		if losses == 0 && len(missingSeqs) == 0 && s.FEC_M == 0 {
+			s.hfEngine.Metrics.AckSuppressedCount.Add(1)
+			return
+		}
+		if len(missingSeqs) > 0 && s.hfEngine.Config.ACK.BatchNAK {
+			s.hfEngine.Metrics.NakBatchesSent.Add(1)
+			s.hfEngine.Metrics.NakItemsAggregated.Add(uint64(len(missingSeqs)))
+			// Suppressed 1 standalone LQR + (len-1) standalone NAKs
+			s.hfEngine.Metrics.AckSuppressedCount.Add(uint64(len(missingSeqs)))
+			s.sendPacketDirect(&protocol.Packet{
+				Type:     protocol.TypeNakBatch,
+				StreamID: s.StreamID,
+				GroupID:  grpID,
+				Losses:   byte(losses),
+				HasLQR:   true,
+				SeqNums:  missingSeqs,
+			})
+		} else {
+			s.sendPacketDirect(&protocol.Packet{
+				Type:     protocol.TypeLqr,
+				StreamID: s.StreamID,
+				GroupID:  grpID,
+				Losses:   byte(losses),
+			})
+		}
+	} else {
+		// Legacy mode: Send LQR packet back
+		s.sendPacketDirect(&protocol.Packet{
+			Type:     protocol.TypeLqr,
+			StreamID: s.StreamID,
+			GroupID:  grpID,
+			Losses:   byte(losses),
+		})
+	}
 
 	// Start periodic NAK loop
 	var sendNakPeriodic func()
@@ -681,6 +902,12 @@ func (s *Session) handleLQRTimeout(grpID uint16) {
 		default:
 		}
 
+		// Respect half-duplex / ARQ / ALE pause (REQ-LNK-02..04)
+		if s.hfEngine != nil && s.hfEngine.Link.IsTimerPaused() {
+			time.AfterFunc(s.NAKDelayDur, sendNakPeriodic)
+			return
+		}
+
 		s.muRecv.Lock()
 		rxBlock, ok := s.rxBlocks[grpID]
 		if !ok || rxBlock.Decoded {
@@ -689,21 +916,46 @@ func (s *Session) handleLQRTimeout(grpID uint16) {
 		}
 
 		if rxBlock.ReceivedCnt < rxBlock.K {
-			// Send NAKs for missing data shards
-			for i := 0; i < rxBlock.K; i++ {
-				if rxBlock.Packets[i] == nil {
-					seqNum := rxBlock.SeqNums[i]
-					s.muRecv.Unlock()
-					s.sendPacketDirect(&protocol.Packet{
-						Type:     protocol.TypeNak,
-						StreamID: s.StreamID,
-						SeqNum:   seqNum,
-					})
-					s.muRecv.Lock()
+			if s.hfEngine != nil && s.hfEngine.Config.ACK.BatchNAK {
+				batch := make([]byte, 0, rxBlock.K-rxBlock.ReceivedCnt)
+				for i := 0; i < rxBlock.K; i++ {
+					if rxBlock.Packets[i] == nil {
+						batch = append(batch, rxBlock.SeqNums[i])
+					}
 				}
+				s.muRecv.Unlock()
+				if len(batch) > 0 {
+					s.hfEngine.Metrics.NakBatchesSent.Add(1)
+					s.hfEngine.Metrics.NakItemsAggregated.Add(uint64(len(batch)))
+					if len(batch) > 1 {
+						//nolint:gosec
+						s.hfEngine.Metrics.AckSuppressedCount.Add(uint64(len(batch) - 1))
+					}
+					s.sendPacketDirect(&protocol.Packet{
+						Type:     protocol.TypeNakBatch,
+						StreamID: s.StreamID,
+						SeqNums:  batch,
+					})
+				}
+			} else {
+				// Legacy mode: Send individual NAKs for missing data shards
+				for i := 0; i < rxBlock.K; i++ {
+					if rxBlock.Packets[i] == nil {
+						seqNum := rxBlock.SeqNums[i]
+						s.muRecv.Unlock()
+						s.sendPacketDirect(&protocol.Packet{
+							Type:     protocol.TypeNak,
+							StreamID: s.StreamID,
+							SeqNum:   seqNum,
+						})
+						s.muRecv.Lock()
+					}
+				}
+				s.muRecv.Unlock()
 			}
+		} else {
+			s.muRecv.Unlock()
 		}
-		s.muRecv.Unlock()
 
 		// Schedule next periodic NAK check
 		time.AfterFunc(s.NAKDelayDur, sendNakPeriodic)
@@ -770,10 +1022,42 @@ func (s *Session) writeTCPRun() {
 			// Extract actual data length
 			dataLen := int(binary.BigEndian.Uint16(payload[0:2]))
 			if dataLen > 0 && 2+dataLen <= len(payload) {
-				_, err := s.Conn.Write(payload[2 : 2+dataLen])
-				if err != nil {
-					log.Printf("[Stream %d] TCP Write error: %v", s.StreamID, err)
-					return
+				frameBody := payload[2 : 2+dataLen]
+				if s.hfPipeline != nil {
+					records, decErr := s.hfPipeline.Decode(frameBody)
+					if decErr != nil {
+						log.Printf("[Stream %d] HF decode/context error (%v): requesting resync", s.StreamID, decErr)
+						reason := protocol.ResyncReasonDecodeError
+						if errors.Is(decErr, hf.ErrEpochMismatch) {
+							reason = protocol.ResyncReasonEpochMismatch
+						} else if errors.Is(decErr, hf.ErrDeltaDesync) {
+							reason = protocol.ResyncReasonDeltaDesync
+						}
+						s.RequestContextResync(reason)
+						continue
+					}
+					for _, rec := range records {
+						if !s.IsServer && s.hfEngine != nil && s.hfEngine.Config.Cache.Enabled {
+							s.muCacheReq.Lock()
+							req := s.lastCacheReq
+							s.lastCacheReq = nil
+							s.muCacheReq.Unlock()
+							if len(req) > 0 {
+								s.hfEngine.Cache.Store(s.hfPolicy.OrigDst, req, rec, s.hfPolicy.CacheTTL, false, time.Now())
+							}
+						}
+						_, err := s.Conn.Write(rec)
+						if err != nil {
+							log.Printf("[Stream %d] TCP Write error: %v", s.StreamID, err)
+							return
+						}
+					}
+				} else {
+					_, err := s.Conn.Write(frameBody)
+					if err != nil {
+						log.Printf("[Stream %d] TCP Write error: %v", s.StreamID, err)
+						return
+					}
 				}
 			}
 		}
@@ -853,21 +1137,119 @@ func (s *Session) updateShaperParams() {
 // HandleNak processes an incoming Negative Acknowledgment (NAK) packet,
 // retrieving the requested packet from cache and re-transmitting it.
 func (s *Session) HandleNak(p *protocol.Packet) {
+	s.retransmitSeq(p.SeqNum)
+}
+
+// HandleNakBatch processes an aggregated NAK_BATCH packet (with optional piggybacked LQR) (REQ-TRN-02).
+func (s *Session) HandleNakBatch(p *protocol.Packet) {
+	if p.HasLQR {
+		s.HandleLQR(&protocol.Packet{
+			Type:     protocol.TypeLqr,
+			StreamID: p.StreamID,
+			GroupID:  p.GroupID,
+			Losses:   p.Losses,
+		})
+	}
+	for _, seq := range p.SeqNums {
+		s.retransmitSeq(seq)
+	}
+}
+
+func (s *Session) retransmitSeq(seqNum byte) {
 	s.updateLastActive()
+
+	// Suppress duplicate upper-layer retransmission if lower-layer ARQ is actively retransmitting (REQ-LNK-02).
+	if s.hfEngine != nil && s.hfEngine.Link.ShouldSuppressRetransmission() {
+		s.hfEngine.Metrics.ARQRetransSuppressed.Add(1)
+		return
+	}
+
 	s.muSend.Lock()
-	cachedPkt, ok := s.harqCache[p.SeqNum]
+	cachedPkt, ok := s.harqCache[seqNum]
 	s.muSend.Unlock()
 
 	if ok {
 		buf, err := protocol.Marshal(cachedPkt)
 		if err == nil {
-			// Re-enqueue packet for transmission (bypass normal FEC group formation)
-			s.Shaper.Enqueue(buf)
+			if s.hfEngine != nil {
+				s.enqueueDataPackets([][]byte{buf}, true)
+			} else {
+				// Re-enqueue packet for transmission (bypass normal FEC group formation)
+				s.Shaper.Enqueue(buf)
+			}
 			atomic.AddUint64(&s.txRetransmissions, 1)
-			log.Printf("[Stream %d] HARQ retransmitting SeqNum %d", s.StreamID, p.SeqNum)
+			log.Printf("[Stream %d] HARQ retransmitting SeqNum %d", s.StreamID, seqNum)
 		}
 	} else {
-		log.Printf("[Stream %d] NAK for SeqNum %d missed (not in cache)", s.StreamID, p.SeqNum)
+		log.Printf("[Stream %d] NAK for SeqNum %d missed (not in cache)", s.StreamID, seqNum)
+	}
+}
+
+// RequestContextResync emits a CTX_SYNC_REQ control frame to the peer (REQ-TRN-04).
+func (s *Session) RequestContextResync(reason byte) {
+	var curEpoch byte = 1
+	if s.hfEngine != nil {
+		s.hfEngine.Contexts.MarkResyncRequested(s.StreamID)
+		if entry, ok := s.hfEngine.Contexts.Get(s.StreamID); ok {
+			curEpoch = entry.Epoch
+		}
+	}
+	s.sendPacketDirect(&protocol.Packet{
+		Type:         protocol.TypeCtxSyncReq,
+		StreamID:     s.StreamID,
+		ContextEpoch: curEpoch,
+		ResyncReason: reason,
+	})
+}
+
+// HandleCtxSyncReq rotates the stream's context epoch, resets stateful codecs, and sends CTX_SYNC (REQ-TRN-04).
+func (s *Session) HandleCtxSyncReq(p *protocol.Packet) {
+	s.updateLastActive()
+	if s.hfEngine == nil {
+		return
+	}
+	entry, ok := s.hfEngine.Contexts.RotateEpochPast(s.StreamID, p.ContextEpoch)
+	if !ok {
+		entry = s.hfEngine.Contexts.Register(hf.ContextEntry{
+			StreamID:          s.StreamID,
+			Epoch:             1,
+			OrigDst:           s.hfPolicy.OrigDst,
+			Priority:          s.hfPolicy.Priority,
+			Boundary:          s.hfPolicy.Boundary,
+			EnableCompression: s.hfPolicy.EnableCompression,
+			EnableDelta:       s.hfPolicy.EnableDelta,
+		})
+	}
+	if s.hfPipeline != nil {
+		s.hfPipeline.ResetState()
+	}
+	s.sendPacketDirect(&protocol.Packet{
+		Type:         protocol.TypeCtxSync,
+		StreamID:     s.StreamID,
+		ContextEpoch: entry.Epoch,
+		ContextFlags: entry.EncodeFlags(),
+		Addr:         entry.OrigDst,
+	})
+}
+
+// HandleCtxSync applies a received context synchronization frame and resets stateful codecs
+// whenever the epoch advances or a resync was requested (REQ-TRN-04).
+func (s *Session) HandleCtxSync(p *protocol.Packet) {
+	s.updateLastActive()
+	if s.hfEngine == nil {
+		return
+	}
+	prevEntry, hadPrev := s.hfEngine.Contexts.Get(s.StreamID)
+	entry := s.hfEngine.Contexts.ApplySync(s.StreamID, p.ContextEpoch, p.ContextFlags, p.Addr)
+	s.hfPolicy.Priority = entry.Priority
+	s.hfPolicy.Boundary = entry.Boundary
+	s.hfPolicy.EnableCompression = entry.EnableCompression
+	s.hfPolicy.EnableDelta = entry.EnableDelta
+	if entry.OrigDst != "" {
+		s.hfPolicy.OrigDst = entry.OrigDst
+	}
+	if s.hfPipeline != nil && (!hadPrev || prevEntry.ResyncPending || prevEntry.Epoch != entry.Epoch) {
+		s.hfPipeline.ResetState()
 	}
 }
 
