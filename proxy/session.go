@@ -102,7 +102,7 @@ type Session struct {
 	closeRecv     bool
 
 	// Receiver State (UDP -> TCP)
-	muRecv       sync.Mutex
+	muRecv       *sync.Mutex
 	nextWriteGrp uint16
 	rxBlocks     map[uint16]*RxBlock
 	writeCond    *sync.Cond
@@ -135,8 +135,29 @@ type Session struct {
 
 // NewSession instantiates a new Session for tracking and pacing data transfer on a stream.
 func NewSession(ctx context.Context, streamID uint16, conn *net.TCPConn, pepAddr *net.UDPAddr, udpConn *net.UDPConn, isServer bool, mtu, bandwidth, k, m int) *Session {
+	// Dynamic calculation of LQRTimeout based on Bandwidth if available.
+	// 1 packet size ~ LinkMTU bytes.
+	// blockDuration = (K + M) * LinkMTU * 8 / Bandwidth seconds.
+	lqrTimeoutDur := 50 * time.Millisecond
+	if bandwidth > 0 {
+		pktBits := float64(mtu * 8)
+		blockSec := (float64(k+m) * pktBits) / float64(bandwidth)
+		lqrTimeoutDur = time.Duration(blockSec*1000)*time.Millisecond + 50*time.Millisecond
+		if lqrTimeoutDur < 50*time.Millisecond {
+			lqrTimeoutDur = 50 * time.Millisecond
+		}
+	}
+
+	burstSize := k + m
+	// Burst interval corresponding to sending K+M packets
+	var burstInterval time.Duration
+	if bandwidth > 0 {
+		burstInterval = time.Duration(float64(k+m)*float64(mtu)*8/float64(bandwidth)*1000) * time.Millisecond
+	}
+
+	muRecv := &sync.Mutex{}
 	subCtx, cancel := context.WithCancel(ctx)
-	s := &Session{
+	return &Session{
 		StreamID:      streamID,
 		Conn:          conn,
 		PEPAddr:       pepAddr,
@@ -146,43 +167,20 @@ func NewSession(ctx context.Context, streamID uint16, conn *net.TCPConn, pepAddr
 		Bandwidth:     bandwidth,
 		FEC_K:         k,
 		FEC_M:         m,
-		curM:          m,                     // Start with max parity
-		LQRTimeoutDur: 50 * time.Millisecond, // Will be updated dynamically based on bandwidth
+		curM:          m, // Start with max parity
+		LQRTimeoutDur: lqrTimeoutDur,
 		NAKDelayDur:   50 * time.Millisecond,
+		Shaper:        shaper.NewShaper(burstSize, burstInterval),
 		FEC:           fec.NewFEC(),
 		txBlocks:      make(map[uint16]*TxBlock),
 		harqCache:     make(map[byte]*protocol.Packet),
+		muRecv:        muRecv,
 		rxBlocks:      make(map[uint16]*RxBlock),
+		writeCond:     sync.NewCond(muRecv),
 		lastActive:    time.Now().UnixNano(),
 		ctx:           subCtx,
 		cancel:        cancel,
 	}
-
-	// Dynamic calculation of LQRTimeout based on Bandwidth if available.
-	// 1 packet size ~ LinkMTU bytes.
-	// blockDuration = (K + M) * LinkMTU * 8 / Bandwidth seconds.
-	if bandwidth > 0 {
-		pktBits := float64(mtu * 8)
-		blockSec := (float64(k+m) * pktBits) / float64(bandwidth)
-		s.LQRTimeoutDur = time.Duration(blockSec*1000)*time.Millisecond + 50*time.Millisecond
-		if s.LQRTimeoutDur < 50*time.Millisecond {
-			s.LQRTimeoutDur = 50 * time.Millisecond
-		}
-	}
-
-	burstSize := k + m
-	// Burst interval corresponding to sending K+M packets
-	var burstInterval time.Duration
-	if bandwidth > 0 {
-		burstInterval = time.Duration(float64(k+m)*float64(mtu)*8/float64(bandwidth)*1000) * time.Millisecond
-	} else {
-		burstInterval = 0
-	}
-
-	s.Shaper = shaper.NewShaper(burstSize, burstInterval)
-	s.writeCond = sync.NewCond(&s.muRecv)
-
-	return s
 }
 
 // EnableHF attaches an HF-IP PEP engine and per-session policy to this Session before Start().
