@@ -156,6 +156,7 @@ func NewSession(ctx context.Context, streamID uint16, conn *net.TCPConn, pepAddr
 	}
 
 	muRecv := &sync.Mutex{}
+	// #nosec G118 -- cancel is stored on Session and called in Session.Close()
 	subCtx, cancel := context.WithCancel(ctx)
 	return &Session{
 		StreamID:      streamID,

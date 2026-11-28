@@ -1,4 +1,4 @@
-GOLANG_CI_LINT_VERSION  ?= v2.11.4
+GOLANG_CI_LINT_VERSION  ?= v2.15.0
 
 .PHONY: build test lintcheck staticcheck vulncheck check clean fmt license-add license-check
 
