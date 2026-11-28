@@ -270,8 +270,8 @@ func (s *Session) Start() {
 // Close terminates all concurrent worker routines, closes the TCP connection,
 // and releases all session timers.
 func (s *Session) Close() {
+	s.cancel()
 	s.closeOnce.Do(func() {
-		s.cancel()
 		if s.hfCoalescer != nil {
 			s.hfCoalescer.Close()
 		}
