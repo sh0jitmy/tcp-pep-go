@@ -5,7 +5,7 @@ go 1.26.11
 require (
 	github.com/klauspost/reedsolomon v1.14.0
 	github.com/redis/go-redis/v9 v9.20.0
-	github.com/tidwall/redcon v1.6.2
+	github.com/tidwall/redcon v1.6.4
 	gopkg.in/yaml.v3 v3.0.1
 )
 
