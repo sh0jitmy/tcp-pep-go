@@ -1,5 +1,17 @@
 # Changelog
 
+## [v0.0.3](https://github.com/sh0jitmy/tcp-pep-go/compare/v0.0.2...v0.0.3) - 2026-12-05
+
+- feat: implement High-Frequency IP (HF-IP) PEP optimization engine  by @sh0jitmy in https://github.com/sh0jitmy/tcp-pep-go/pull/24
+- build(deps): bump github.com/tidwall/redcon from 1.6.2 to 1.6.4 by @dependabot[bot] in https://github.com/sh0jitmy/tcp-pep-go/pull/19
+- build(deps): bump github.com/klauspost/reedsolomon from 1.14.0 to 1.14.2 by @dependabot[bot] in https://github.com/sh0jitmy/tcp-pep-go/pull/22
+- build(deps): bump actions/setup-go from 6.4.0 to 7.0.0 by @dependabot[bot] in https://github.com/sh0jitmy/tcp-pep-go/pull/18
+- build(deps): bump actions/checkout from 6.0.2 to 7.0.1 by @dependabot[bot] in https://github.com/sh0jitmy/tcp-pep-go/pull/20
+- feat: harden monitoring endpoints with auto-managed HTTPS, API key auth, OpenTelemetry, and rotatable logging by @sh0jitmy in https://github.com/sh0jitmy/tcp-pep-go/pull/30
+- build(deps): bump actions/checkout from 6.0.2 to 7.0.1 by @dependabot[bot] in https://github.com/sh0jitmy/tcp-pep-go/pull/29
+- build(deps): bump Songmu/tagpr from 1.19.0 to 1.22.0 by @dependabot[bot] in https://github.com/sh0jitmy/tcp-pep-go/pull/28
+- build(deps): bump actions/setup-go from 6.4.0 to 7.1.0 by @dependabot[bot] in https://github.com/sh0jitmy/tcp-pep-go/pull/26
+
 ## [v0.0.2](https://github.com/sh0jitmy/tcp-pep-go/compare/v0.0.1...v0.0.2) - 2026-06-07
 - Fix packet loss by @sh0jitmy in https://github.com/sh0jitmy/tcp-pep-go/pull/6
 - chore: update go by @sh0jitmy in https://github.com/sh0jitmy/tcp-pep-go/pull/11
