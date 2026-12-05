@@ -100,10 +100,30 @@ The PEP daemon supports the following command-line flags:
 | `-fec-k` | int | `10` | FEC data shards $K$ (number of data packets in one coding block). |
 | `-fec-m` | int | `3` | FEC maximum parity shards $M$ (maximum number of parity packets in one block, defining the upper bound for adaptive scaling). |
 | `-idle-timeout` | int | `300` | Session idle timeout in seconds before resources are automatically cleaned up. |
-| `-redis-addr` | string | `:6379` | Address of the embedded Redis (RESP) monitoring server. Set to an empty string to disable. |
-| `-http-addr` | string | `:8080` | Address of the embedded HTTP/HTTPS monitoring server. Set to an empty string to disable. |
-| `-http-cert` | string | `""` | Path to the SSL certificate file (.crt) for HTTPS monitoring. If set, HTTPS is enabled. |
-| `-http-key` | string | `""` | Path to the SSL private key file (.key) for HTTPS monitoring. Must be provided alongside `-http-cert`. |
+| `-redis-addr` | string | `127.0.0.1:6379` | Address of the embedded Redis (RESP) monitoring server (loopback-only by default). Set to empty string to disable. |
+| `-redis-tls` | bool | `false` | Enable TLS 1.2+ on the embedded Redis monitoring server (shares TLSManager with HTTPS monitor). |
+| `-http-addr` | string | `127.0.0.1:8080` | Address of the embedded HTTP/HTTPS monitoring server (loopback-only by default). Set to empty string to disable. |
+| `-http-cert` | string | `""` | Path to external TLS certificate file (.crt) for HTTPS monitoring (supports zero-downtime hot reload). |
+| `-http-key` | string | `""` | Path to external TLS private key file (.key) for HTTPS monitoring. Must be provided alongside `-http-cert`. |
+| `-http-tls-auto` | bool | `true` | Auto-generate and auto-renew an ECDSA P-256 self-signed TLS certificate for on-premise HTTPS when `-http-cert`/`-http-key` are unset. |
+| `-http-tls-dir` | string | `""` | Directory to persist the auto-generated TLS cert/key (`0600`) across restarts so clients can pin its SHA-256 fingerprint. |
+| `-http-tls-hosts` | string | `""` | Comma-separated extra DNS names or IP addresses added to the auto-generated certificate SANs. |
+| `-api-key-file` | string | `""` | Path to multi-key API key file (supports overlapping keys, `read:`/`admin:` scopes, SIGHUP/mtime hot reload). Env vars `TCP_PEP_API_KEY` / `TCP_PEP_API_KEYS` are also supported. |
+| `-api-key-auto-init` | bool | `true` | Auto-generate a 256-bit API key file (`0600`) on first startup when `-api-key-file` does not exist. |
+| `-allow-insecure-monitor` | bool | `false` | Allow binding monitoring endpoints to non-loopback addresses without TLS and API key authentication (not recommended). |
+| `-pprof-enable` | bool | `false` | Enable `admin`-scoped, HTTPS-protected `/debug/pprof/*` endpoints on the private monitoring mux. |
+| `-log-file` | string | `""` | Path to rotating structured log file (`0600`). Empty writes to stderr only. |
+| `-log-format` | string | `json` | Structured log format (`json` or `text`) via `log/slog` with automatic `trace_id`/`span_id` and `log_type="audit"` tagging. |
+| `-log-level` | string | `info` | Minimum log level (`debug`, `info`, `warn`, `error`). |
+| `-log-max-size-mb` | int | `50` | Maximum log file size in MiB before rotation. |
+| `-log-max-backups` | int | `5` | Maximum number of rotated backup log files to retain. |
+| `-log-max-age-days` | int | `30` | Maximum retention age in days for rotated log files. |
+| `-log-compress` | bool | `true` | Gzip-compress rotated log backup files. |
+| `-log-also-stderr` | bool | `false` | Duplicate log output to stderr when `-log-file` is configured. |
+| `-otel-endpoint` | string | `""` | OpenTelemetry OTLP/HTTP collector endpoint (e.g. `127.0.0.1:4318` or `https://otel.internal:4318`; falls back to `OTEL_EXPORTER_OTLP_ENDPOINT`). |
+| `-otel-service-name` | string | `tcp-pep-go` | OpenTelemetry `service.name` resource attribute. |
+| `-otel-insecure` | bool | `false` | Use plain HTTP for OTLP/HTTP export (e.g., localhost collector). |
+| `-otel-export-interval` | duration | `15s` | Periodic OpenTelemetry metric export interval. |
 
 ---
 
@@ -139,20 +159,91 @@ Start the PEP daemon on the client side (intercepting transparently redirected T
 
 ## Real-time Monitoring via Built-in HTTP/HTTPS Interface
 
-The Client-PEP and Server-PEP daemons spin up a lightweight embedded HTTP/HTTPS server (on port `:8080` by default or as configured via `-http-addr`).
+The Client-PEP and Server-PEP daemons spin up a hardened embedded HTTPS server (bound to `127.0.0.1:8080` by default with TLS 1.2+ enabled via `-http-tls-auto=true`).
 
-You can fetch live session statistics in JSON format by sending a GET request to `/` or `/stats`.
+### On-Premise Low-Maintenance Security Design
+- **Zero-Touch Auto-Managed TLS**: When `-http-cert`/`-http-key` are omitted, an ECDSA P-256 self-signed certificate is generated automatically and renewed in the background before expiry with zero downtime. Pass `-http-tls-dir` to persist the cert/key (`0600`) across restarts so clients can pin the logged SHA-256 fingerprint. External certs from an internal CA are hot-reloaded on `SIGHUP` or file modification.
+- **Overlapping Multi-Key API Auth (Zero-Downtime Rollover)**: Provide API keys via `TCP_PEP_API_KEY` or `-api-key-file` (auto-initialized with `0600` permissions if missing). Multiple keys can be active simultaneously for painless rotation without forced expiry; optional `read:` / `admin:` prefixes separate read-only monitoring from `POST /link` control, and repeated failures are rate-limited (`429`).
+- **Fail-Closed Exposure Guard**: Binding `-http-addr` or `-redis-addr` to a non-loopback address requires both TLS and API key authentication unless `-allow-insecure-monitor` is explicitly passed.
 
-### 1. Querying over HTTP
+### 1. Option A (Recommended, Zero-Maintenance): Auto-Managed HTTPS + API Key
+No external `openssl` commands needed—certificates and API key files are auto-generated (`0600`) on first boot and auto-renewed 30 days before expiration without restarting:
 ```bash
-$ curl http://127.0.0.1:8080/stats
+./tcp-pep-daemon -mode client -routes routes.yaml \
+  -http-addr 0.0.0.0:8443 \
+  -http-tls-dir /var/lib/tcp-pep/tls \
+  -http-tls-hosts "pep.internal,192.168.10.5" \
+  -api-key-file /var/lib/tcp-pep/api.keys
 ```
-or
+Copy `/var/lib/tcp-pep/tls/monitor.crt` to monitoring clients to verify TLS strictly without `-k`:
 ```bash
-$ curl http://127.0.0.1:8080/
+$ curl --cacert /var/lib/tcp-pep/tls/monitor.crt \
+    -H "Authorization: Bearer <API_KEY>" \
+    https://192.168.10.5:8443/stats
+
+$ curl --cacert /var/lib/tcp-pep/tls/monitor.crt \
+    -H "X-API-Key: <API_KEY>" \
+    https://192.168.10.5:8443/metrics/hf
+```
+Zero-downtime API key rotation:
+```bash
+# 1. Append the new key (both old and new keys are valid simultaneously)
+echo "admin:<NEW_API_KEY>" >> /var/lib/tcp-pep/api.keys
+kill -HUP <PID>
+
+# 2. After migrating clients, remove the old key line and reload
+kill -HUP <PID>
 ```
 
-### 2. JSON Response Example
+### 2. Option B: Private CA / `openssl` Certificate Generation & Hot Reload
+If you prefer issuing certificates from an on-premise private CA with SANs (ECDSA P-256):
+```bash
+# 1. Create a private CA (one-time)
+openssl ecparam -name prime256v1 -genkey -noout -out ca.key
+openssl req -x509 -new -nodes -key ca.key -sha256 -days 3650 \
+  -subj "/CN=tcp-pep-onprem-ca" -out ca.crt
+
+# 2. Generate server key & CSR
+openssl ecparam -name prime256v1 -genkey -noout -out server.key
+openssl req -new -key server.key -subj "/CN=pep.internal" -out server.csr
+
+# 3. Sign server certificate with SANs
+cat <<'EOF' > san.ext
+subjectAltName = DNS:localhost,DNS:pep.internal,IP:127.0.0.1,IP:192.168.10.5
+extendedKeyUsage = serverAuth
+EOF
+openssl x509 -req -in server.csr -CA ca.crt -CAkey ca.key -CAcreateserial \
+  -out server.crt -days 825 -sha256 -extfile san.ext
+
+chmod 600 server.key ca.key
+```
+Start the daemon with `-http-cert`/`-http-key`, and reload updated certificates without downtime via `SIGHUP`:
+```bash
+./tcp-pep-daemon -mode client -routes routes.yaml \
+  -http-addr 0.0.0.0:8443 \
+  -http-cert /etc/tcp-pep/server.crt \
+  -http-key /etc/tcp-pep/server.key \
+  -api-key-file /etc/tcp-pep/api.keys
+
+# Verify with private CA certificate
+curl --cacert ca.crt -H "Authorization: Bearer <API_KEY>" https://192.168.10.5:8443/stats
+
+# Zero-downtime reload after replacing cert/key files
+kill -HUP <PID>
+```
+
+### 3. Option C: Localhost-Only Plain HTTP (Reverse Proxy / SSH Tunnel)
+When placing `tcp-pep-daemon` behind a local reverse proxy (Nginx/Envoy) or accessing it via SSH port forwarding, plain HTTP remains available on loopback (`127.0.0.1`) via `-http-tls-auto=false` (non-loopback plain HTTP is blocked by fail-closed default):
+```bash
+./tcp-pep-daemon -mode client -routes routes.yaml \
+  -http-addr 127.0.0.1:8080 -http-tls-auto=false
+
+# Example: access securely from an admin host over SSH port forwarding
+ssh -L 18080:127.0.0.1:8080 user@pep-host
+curl http://127.0.0.1:18080/stats
+```
+
+### 4. JSON Response Example
 ```json
 {
   "1": {
@@ -174,21 +265,26 @@ $ curl http://127.0.0.1:8080/
 }
 ```
 
-### 3. Querying over HTTPS
-When certificate and key paths are specified:
+### 5. OpenTelemetry (OTLP/HTTP) & Rotatable Structured Logging
+- **OpenTelemetry Export**: Configure `-otel-endpoint` (or `OTEL_EXPORTER_OTLP_ENDPOINT`) to export W3C `traceparent`-correlated HTTP traces and PEP/HF/Auth/Runtime metrics over OTLP/HTTP (`/v1/traces`, `/v1/metrics`) to any OpenTelemetry Collector.
+- **Structured Audit Logging & Built-in Rotation**: Configure `-log-file` to emit `log/slog` JSON logs (`0600`) with built-in size rotation, backup count/age pruning, gzip compression, and `SIGHUP` file reopen compatibility with external `logrotate`. Security/control events carry `"log_type":"audit"` plus `trace_id`/`span_id` for Fluent Bit / SIEM routing.
+- **Healthz & Protected `pprof`**: `GET /healthz` exposes liveness/uptime, and `-pprof-enable` exposes `/debug/pprof/*` strictly behind HTTPS + `admin` API key scope.
 ```bash
-$ ./tcp-pep-daemon -http-addr :8443 -http-cert server.crt -http-key server.key
-```
-In this case, query the endpoint using HTTPS (use `-k` or `--insecure` if you are using self-signed certificates):
-```bash
-$ curl -k https://127.0.0.1:8443/stats
+./tcp-pep-daemon -mode client -routes routes.yaml -hf-enable \
+  -http-addr 0.0.0.0:8443 \
+  -http-tls-dir /var/lib/tcp-pep/tls \
+  -api-key-file /var/lib/tcp-pep/api.keys \
+  -log-file /var/log/tcp-pep/daemon.log \
+  -log-format json -log-max-size-mb 50 -log-max-backups 7 -log-max-age-days 30 \
+  -otel-endpoint https://otel-collector.internal:4318 \
+  -pprof-enable
 ```
 
 ---
 
 ## Real-time Monitoring via Built-in Redis Interface
 
-The Client-PEP daemon spins up a lightweight embedded Redis-protocol compatible server (on port `:6379` by default or as configured via `-redis-addr`). 
+The Client-PEP daemon spins up a lightweight embedded Redis-protocol compatible server (`127.0.0.1:6379` by default; pass `-redis-addr ""` to disable). When API key authentication is configured, Redis `AUTH` is automatically enforced, and `-redis-tls` enables TLS 1.2+ using the shared `TLSManager`.
 
 You can query live session statistics, adaptive parity statuses, and network traffic volume directly using `redis-cli`:
 

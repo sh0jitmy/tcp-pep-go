@@ -100,10 +100,30 @@ kill -HUP <TCP_PEP_DAEMONのプロセスID>
 | `-fec-k` | int | `10` | FECデータシャード数 $K$。1ブロックを構成するデータパケットの数。 |
 | `-fec-m` | int | `3` | FEC最大パリティシャード数 $M$。1ブロックあたりの最大パリティ数（動的適応時の上限値）。 |
 | `-idle-timeout` | int | `300` | セッションが無通信のまま自動クリーンアップされるまでのタイムアウト時間（秒）。 |
-| `-redis-addr` | string | `:6379` | 内蔵 Redis (RESP) 監視サーバーの待受アドレス。空文字列を指定すると無効化されます。 |
-| `-http-addr` | string | `:8080` | 内蔵 HTTP/HTTPS 監視サーバーの待受アドレス。空文字列を指定すると無効化されます。 |
-| `-http-cert` | string | `""` | HTTPS監視用SSL証明書ファイル (.crt) のパス。指定するとHTTPSが有効化されます。 |
-| `-http-key` | string | `""` | HTTPS監視用SSL秘密鍵ファイル (.key) のパス。証明書とともに指定する必要があります。 |
+| `-redis-addr` | string | `127.0.0.1:6379` | 内蔵 Redis (RESP) 監視サーバーの待受アドレス（デフォルトはローカルホスト限定）。空文字列で無効化。 |
+| `-redis-tls` | bool | `false` | 内蔵 Redis 監視サーバーで TLS 1.2+ を有効化（HTTP監視と同一の TLSManager を共有）。 |
+| `-http-addr` | string | `127.0.0.1:8080` | 内蔵 HTTP/HTTPS 監視サーバーの待受アドレス（デフォルトはローカルホスト限定）。空文字列で無効化。 |
+| `-http-cert` | string | `""` | 外部 TLS 証明書ファイル (.crt) のパス。指定するとホットリロード対応で HTTPS を有効化します。 |
+| `-http-key` | string | `""` | 外部 TLS 秘密鍵ファイル (.key) のパス。`-http-cert` とともに指定する必要があります。 |
+| `-http-tls-auto` | bool | `true` | `-http-cert`/`-http-key` 未指定時に ECDSA P-256 自己署名証明書を自動生成・期限前自動更新して HTTPS 化します。 |
+| `-http-tls-dir` | string | `""` | 自動生成した TLS 証明書/鍵を `0600` で永続化するディレクトリ（再起動後もフィンガープリントを維持）。 |
+| `-http-tls-hosts` | string | `""` | 自動生成証明書の SAN に追加するホスト名・IP（カンマ区切り）。 |
+| `-api-key-file` | string | `""` | APIキーファイルパス（複数キー併存・無停止ローテーション・`read:`/`admin:` 権限分離対応）。環境変数 `TCP_PEP_API_KEY` / `TCP_PEP_API_KEYS` も利用可。 |
+| `-api-key-auto-init` | bool | `true` | `-api-key-file` が未存在の場合、初回起動時に256bit乱数APIキーファイルを `0600` で自動生成します。 |
+| `-allow-insecure-monitor` | bool | `false` | 非ループバックアドレスへ監視ポートを公開する際、TLS＋APIキー認証なしでの起動を許可します（非推奨）。 |
+| `-pprof-enable` | bool | `false` | 監視サーバー上に `admin` 権限＋HTTPS 保護付きの `/debug/pprof/*` を有効化します。 |
+| `-log-file` | string | `""` | ローテーション対応ログ出力先ファイルパス（`0600`）。空文字列の場合は標準エラー出力のみ。 |
+| `-log-format` | string | `json` | 構造化ログ形式（`json` または `text`）。`log/slog` により `trace_id`/`span_id`・`log_type="audit"` を付与。 |
+| `-log-level` | string | `info` | ログレベル（`debug` / `info` / `warn` / `error`）。 |
+| `-log-max-size-mb` | int | `50` | ログローテーションを実行する単一ファイル最大サイズ（MiB）。 |
+| `-log-max-backups` | int | `5` | 保持するローテーション済みログ世代数の上限。 |
+| `-log-max-age-days` | int | `30` | ローテーション済みログの最大保持日数。 |
+| `-log-compress` | bool | `true` | ローテーション済みログを gzip 圧縮します。 |
+| `-log-also-stderr` | bool | `false` | `-log-file` 指定時に標準エラー出力へもログを複製出力します。 |
+| `-otel-endpoint` | string | `""` | OpenTelemetry OTLP/HTTP Collector エンドポイント（例: `127.0.0.1:4318` / `https://otel.internal:4318`。環境変数 `OTEL_EXPORTER_OTLP_ENDPOINT` も参照）。 |
+| `-otel-service-name` | string | `tcp-pep-go` | OpenTelemetry の `service.name` リソース属性。 |
+| `-otel-insecure` | bool | `false` | OTLP/HTTP 送信に平文 HTTP を使用（ローカル Collector 向け）。 |
+| `-otel-export-interval` | duration | `15s` | OpenTelemetry メトリクスの定期エクスポート間隔。 |
 
 ---
 
@@ -140,18 +160,99 @@ TCPトラフィックを透過的にインターセプトするホストで起�
 
 ## 内蔵 HTTP/HTTPS インターフェースによるリアルタイムモニタリング
 
-HTTP 監視サーバー（デフォルトポート `:8080` または `-http-addr` で指定）は、現在アクティブなすべてのセッション統計情報を一括で JSON 形式で返却するシンプルな GET API エンドポイントを提供します。
+監視サーバー（デフォルト `127.0.0.1:8080`、TLS 1.2+ 自動有効）は、セッション統計（`/`・`/stats`）、HFメトリクス（`/metrics/hf`）、およびリンク制御（`/link`）を JSON で提供します。
 
-### 1. HTTP でのクエリ例
+### オンプレミス向けセキュリティ運用（証明書・APIキーの低負荷管理）
+- **証明書の手動更新不要（自動生成＆自動更新）**: `-http-cert` / `-http-key` を指定しない場合でも、デフォルト（`-http-tls-auto=true`）で ECDSA P-256 自己署名証明書を自動生成し、有効期限の30日前にバックグラウンドで無停止更新します。`-http-tls-dir` を指定すると再起動後も同じ証明書（SHA-256 フィンガープリント）が維持されます。内部 CA の証明書を使う場合も `SIGHUP` やファイル更新で無停止リロードされます。
+- **無停止ローテーション対応の API キー認証**: 環境変数（`TCP_PEP_API_KEY`）またはキーファイル（`-api-key-file`）で認証を有効化できます。キーファイルが存在しない場合は初回起動時に安全な 256bit キーを `0600` で自動生成します。複数キーを同時に有効化できるため、新しいキーを追記 → クライアント切替 → 旧キー削除（`SIGHUP` または自動検知）でダウンタイムや強制失効なしに運用できます。
+- **権限分離とブルートフォース防御**: キーファイルに `read:<key>` と書くと閲覧専用（`POST /link` は `403`）、`admin:<key>` またはプレフィックスなしでフル制御となります。認証失敗が続く送信元 IP は自動でレート制限（`429`）されます。
+- **フェイルクローズ**: `127.0.0.1` 以外へ監視ポートを公開する場合、TLS と API キー認証の両方が有効でない限り起動を拒否します（`-allow-insecure-monitor` で明示解除可能）。
+
+### 1. パターン A（推奨・手間ゼロ）: 自動管理 HTTPS + API キー
+外部の証明書作成ツール（`openssl` 等）を使わずに、初回起動時に証明書と API キーファイルを `0600` で自動生成します。証明書は有効期限30日前に自動で無停止更新されます。
 ```bash
-$ curl http://127.0.0.1:8080/stats
+./tcp-pep-daemon \
+  -mode client \
+  -routes routes.yaml \
+  -http-addr 0.0.0.0:8443 \
+  -http-tls-dir /var/lib/tcp-pep/tls \
+  -http-tls-hosts "pep.internal,192.168.10.5" \
+  -api-key-file /var/lib/tcp-pep/api.keys
 ```
-またはルートパスへのアクセスでも同様の情報を取得できます：
+自動生成された証明書（`/var/lib/tcp-pep/tls/monitor.crt`）を監視クライアントへ配布すれば、`-k` なしで厳格に検証できます：
 ```bash
-$ curl http://127.0.0.1:8080/
+# Authorization: Bearer または X-API-Key ヘッダでアクセス
+$ curl --cacert /var/lib/tcp-pep/tls/monitor.crt \
+    -H "Authorization: Bearer <API_KEY>" \
+    https://192.168.10.5:8443/stats
+
+$ curl --cacert /var/lib/tcp-pep/tls/monitor.crt \
+    -H "X-API-Key: <API_KEY>" \
+    https://192.168.10.5:8443/metrics/hf
+```
+API キーの無停止ローテーション手順：
+```bash
+# 1. 新しいキーを追記（旧キーと新キーが同時に有効）
+echo "admin:<NEW_API_KEY>" >> /var/lib/tcp-pep/api.keys
+kill -HUP <PID>
+
+# 2. 監視クライアント側のキーを新キーへ移行後、旧キーの行を削除して反映
+kill -HUP <PID>
 ```
 
-### 2. レスポンス JSON 例
+### 2. パターン B: 自前 CA / `openssl` による証明書作成と無停止更新
+オンプレミス環境で独自のプライベート CA や `openssl` により発行した証明書を使う場合の手順例です（SAN 付き ECDSA P-256 証明書）：
+```bash
+# 1. プライベート CA の作成（初回のみ）
+openssl ecparam -name prime256v1 -genkey -noout -out ca.key
+openssl req -x509 -new -nodes -key ca.key -sha256 -days 3650 \
+  -subj "/CN=tcp-pep-onprem-ca" -out ca.crt
+
+# 2. サーバー秘密鍵・CSR の作成
+openssl ecparam -name prime256v1 -genkey -noout -out server.key
+openssl req -new -key server.key -subj "/CN=pep.internal" -out server.csr
+
+# 3. SAN（Subject Alternative Name）拡張を付けてサーバー証明書を署名
+cat <<'EOF' > san.ext
+subjectAltName = DNS:localhost,DNS:pep.internal,IP:127.0.0.1,IP:192.168.10.5
+extendedKeyUsage = serverAuth
+EOF
+openssl x509 -req -in server.csr -CA ca.crt -CAkey ca.key -CAcreateserial \
+  -out server.crt -days 825 -sha256 -extfile san.ext
+
+# 4. 秘密鍵のパーミッションを 0600 に制限
+chmod 600 server.key ca.key
+```
+証明書を指定して起動し、更新時はファイル差し替え後に `SIGHUP` を送るだけで無停止リロードされます：
+```bash
+./tcp-pep-daemon \
+  -mode client \
+  -routes routes.yaml \
+  -http-addr 0.0.0.0:8443 \
+  -http-cert /etc/tcp-pep/server.crt \
+  -http-key /etc/tcp-pep/server.key \
+  -api-key-file /etc/tcp-pep/api.keys
+
+# 監視クライアント側（プライベート CA 証明書で検証）
+curl --cacert ca.crt -H "Authorization: Bearer <API_KEY>" https://192.168.10.5:8443/stats
+
+# 証明書ファイル差し替え後の無停止リロード
+kill -HUP <PID>
+```
+
+### 3. パターン C: ローカル限定 HTTP 併用（リバースプロキシ / SSH トンネル構成）
+同一ホストの Nginx / Envoy 等のリバースプロキシ背後、または SSH ポートフォワード経由で監視する場合は、`127.0.0.1` 限定で平文 HTTP を利用できます（非ループバックアドレスでの平文 HTTP はデフォルトで起動拒否されます）：
+```bash
+# ローカルループバック限定で HTTP 起動
+./tcp-pep-daemon -mode client -routes routes.yaml \
+  -http-addr 127.0.0.1:8080 -http-tls-auto=false
+
+# 例: 保守端末から SSH ポートフォワード経由で安全に参照
+ssh -L 18080:127.0.0.1:8080 user@pep-host
+curl http://127.0.0.1:18080/stats
+```
+
+### 4. レスポンス JSON 例
 ```json
 {
   "1": {
@@ -173,21 +274,32 @@ $ curl http://127.0.0.1:8080/
 }
 ```
 
-### 3. HTTPS 有効化時のクエリ例
-証明書と鍵を指定して起動した場合：
+### 5. OpenTelemetry (OTLP/HTTP) ＆ 構造化ローテーションログ運用例
+- **OpenTelemetry 連携**: `-otel-endpoint`（または `OTEL_EXPORTER_OTLP_ENDPOINT`）を指定すると、W3C `traceparent` 伝搬付きの HTTP トレーススパンおよび PEP/HF/Auth/Runtime メトリクスを OTLP/HTTP（`/v1/traces`, `/v1/metrics`）で OpenTelemetry Collector へ自動エクスポートします。
+- **構造化ログ・監査ログ・ローテーション**: `-log-file` を指定すると `log/slog` JSON 形式で `0600` ファイルへ出力し、サイズ上限・世代上限・保持日数・gzip 圧縮による自動ローテーションを行います。認証失敗・権限拒否・`/link` 変更・証明書リロード等のセキュリティイベントは `"log_type":"audit"` と `trace_id`/`span_id` 付きで記録されるため、Fluent Bit / Loki 等で監査ログを分離ルーティングできます。また外部 `logrotate` 併用時も `kill -HUP <PID>` でログファイルを無停止再オープンします。
+- **安全な `pprof` とヘルスチェック**: `/healthz` で稼働状態・OTel有効状態を確認でき、`-pprof-enable` を指定すると `admin` スコープの API キー＋HTTPS で保護された `/debug/pprof/*` が利用できます。
 ```bash
-$ ./tcp-pep-daemon -http-addr :8443 -http-cert cert.pem -http-key key.pem
-```
-この場合、クライアントは HTTPS で接続する必要があります（自己署名証明書などの場合は必要に応じて `-k` / `--insecure` を付与してください）：
-```bash
-$ curl -k https://127.0.0.1:8443/stats
+./tcp-pep-daemon \
+  -mode client \
+  -routes routes.yaml \
+  -hf-enable \
+  -http-addr 0.0.0.0:8443 \
+  -http-tls-dir /var/lib/tcp-pep/tls \
+  -api-key-file /var/lib/tcp-pep/api.keys \
+  -log-file /var/log/tcp-pep/daemon.log \
+  -log-format json \
+  -log-max-size-mb 50 \
+  -log-max-backups 7 \
+  -log-max-age-days 30 \
+  -otel-endpoint https://otel-collector.internal:4318 \
+  -pprof-enable
 ```
 
 ---
 
 ## 内蔵 Redis インターフェースによるリアルタイムモニタリング
 
-Client-PEP は内蔵の軽量 Redis 互換サーバー（デフォルトポート `:6379` または `-redis-addr` で指定）を起動します。
+Client-PEP は内蔵の軽量 Redis 互換サーバー（デフォルト `127.0.0.1:6379`、`-redis-addr ""` で無効化可）を起動します。API キー認証が有効な場合は Redis `AUTH` 認証も自動で有効化され、`-redis-tls` を指定すると HTTPS 監視と同一の TLS 証明書で暗号化されます。
 
 `redis-cli` を用いて、稼働中のセッションの統計、適応 FEC の状態、および送受信ネットワーク流量をリアルタイムにクエリできます。
 

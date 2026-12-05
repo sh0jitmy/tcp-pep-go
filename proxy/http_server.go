@@ -15,14 +15,29 @@
 package proxy
 
 import (
+	"crypto/tls"
 	"encoding/json"
 	"log"
+	"log/slog"
 	"net"
 	"net/http"
+	"net/http/pprof"
 	"strings"
 	"time"
 
 	"tcp-pep-go/hf"
+	"tcp-pep-go/obs"
+
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+)
+
+const (
+	httpReadHeaderTimeout = 5 * time.Second
+	httpReadTimeout       = 10 * time.Second
+	httpWriteTimeout      = 10 * time.Second
+	httpIdleTimeout       = 60 * time.Second
+	httpMaxLinkBodyBytes  = 16 * 1024
 )
 
 // HFEngineProvider is an optional interface implemented by PEP instances with HF-IP support.
@@ -32,52 +47,147 @@ type HFEngineProvider interface {
 
 // HTTPServer implements the built-in HTTP/HTTPS server to expose live PEP statistics as JSON.
 type HTTPServer struct {
-	addr     string
-	peps     []PEPInstance
-	certFile string
-	keyFile  string
-	server   *http.Server
-	ln       net.Listener
+	addr         string
+	peps         []PEPInstance
+	certFile     string
+	keyFile      string
+	tlsMgr       *TLSManager
+	ownsTLSMgr   bool
+	auth         *APIKeyAuthenticator
+	telemetry    *obs.Telemetry
+	pprofEnabled bool
+	startedAt    time.Time
+	server       *http.Server
+	ln           net.Listener
 }
 
 // NewHTTPServer instantiates a new HTTPServer monitoring daemon.
 func NewHTTPServer(addr string, certFile, keyFile string, peps ...PEPInstance) *HTTPServer {
 	return &HTTPServer{
-		addr:     addr,
-		certFile: certFile,
-		keyFile:  keyFile,
-		peps:     peps,
+		addr:      addr,
+		certFile:  certFile,
+		keyFile:   keyFile,
+		peps:      peps,
+		startedAt: time.Now(),
 	}
 }
 
-// Start listens on the configured address and runs the HTTP request multiplexer.
+// SetTLSManager attaches a TLSManager (auto-managed or hot-reloadable external cert) before Start().
+func (s *HTTPServer) SetTLSManager(mgr *TLSManager) {
+	s.tlsMgr = mgr
+	s.ownsTLSMgr = false
+}
+
+// SetAuthenticator attaches an APIKeyAuthenticator for Bearer / X-API-Key authentication before Start().
+func (s *HTTPServer) SetAuthenticator(auth *APIKeyAuthenticator) {
+	s.auth = auth
+}
+
+// SetTelemetry attaches OpenTelemetry tracing and metrics instrumentation before Start().
+func (s *HTTPServer) SetTelemetry(t *obs.Telemetry) {
+	s.telemetry = t
+}
+
+// EnablePprof enables RoleAdmin-protected /debug/pprof/* profiling handlers on the private mux before Start().
+func (s *HTTPServer) EnablePprof() {
+	s.pprofEnabled = true
+}
+
+// TLSEnabled reports whether TLS is configured on this server.
+func (s *HTTPServer) TLSEnabled() bool {
+	return s.tlsMgr != nil || (s.certFile != "" && s.keyFile != "")
+}
+
+// ReloadSecurity reloads TLS certificates and API keys without interrupting active connections.
+func (s *HTTPServer) ReloadSecurity() error {
+	if s.tlsMgr != nil {
+		if err := s.tlsMgr.Reload(); err != nil {
+			return err
+		}
+	}
+	if s.auth != nil {
+		if err := s.auth.Reload(); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// Start listens on the configured address and runs the hardened HTTP/HTTPS request multiplexer.
 func (s *HTTPServer) Start() error {
+	// If certFile/keyFile were passed directly to NewHTTPServer, wrap them with TLSManager for TLS 1.2+ & hot reload.
+	if s.tlsMgr == nil && (s.certFile != "" || s.keyFile != "") {
+		mgr, err := NewTLSManager(TLSConfig{
+			CertFile: s.certFile,
+			KeyFile:  s.keyFile,
+		})
+		if err != nil {
+			return err
+		}
+		s.tlsMgr = mgr
+		s.ownsTLSMgr = true
+	}
+
 	ln, err := net.Listen("tcp", s.addr)
 	if err != nil {
+		if s.ownsTLSMgr && s.tlsMgr != nil {
+			s.tlsMgr.Close()
+		}
 		return err
 	}
 	s.ln = ln
 	s.addr = ln.Addr().String()
 
+	useTLS := s.tlsMgr != nil
+
+	if s.telemetry != nil {
+		if s.auth != nil {
+			s.auth.SetTelemetry(s.telemetry)
+		}
+		if err := s.telemetry.RegisterPEPObservables(s.collectPEPObservables); err != nil {
+			log.Printf("[HTTPServer] Failed to register OTel PEP observables: %v", err)
+		}
+	}
+
 	mux := http.NewServeMux()
-	mux.HandleFunc("/", s.handleStats)
-	mux.HandleFunc("/stats", s.handleStats)
-	mux.HandleFunc("/metrics/hf", s.handleHFMetrics)
-	mux.HandleFunc("/link", s.handleLinkControl)
+	mux.HandleFunc("/", s.withObservability("/", RoleRead, useTLS, s.handleStats))
+	mux.HandleFunc("/stats", s.withObservability("/stats", RoleRead, useTLS, s.handleStats))
+	mux.HandleFunc("/metrics/hf", s.withObservability("/metrics/hf", RoleRead, useTLS, s.handleHFMetrics))
+	mux.HandleFunc("/link", s.withLinkObservability(useTLS, s.handleLinkControl))
+	mux.HandleFunc("/healthz", s.withObservability("/healthz", RoleRead, useTLS, s.handleHealthz))
+	if s.pprofEnabled {
+		mux.HandleFunc("/debug/pprof/", s.withObservability("/debug/pprof", RoleAdmin, useTLS, pprof.Index))
+		mux.HandleFunc("/debug/pprof/cmdline", s.withObservability("/debug/pprof", RoleAdmin, useTLS, pprof.Cmdline))
+		mux.HandleFunc("/debug/pprof/profile", s.withObservability("/debug/pprof", RoleAdmin, useTLS, pprof.Profile))
+		mux.HandleFunc("/debug/pprof/symbol", s.withObservability("/debug/pprof", RoleAdmin, useTLS, pprof.Symbol))
+		mux.HandleFunc("/debug/pprof/trace", s.withObservability("/debug/pprof", RoleAdmin, useTLS, pprof.Trace))
+	}
 
 	s.server = &http.Server{
 		Handler:           mux,
-		ReadHeaderTimeout: 0, // Keep default, but can be configured if needed
+		ReadHeaderTimeout: httpReadHeaderTimeout,
+		ReadTimeout:       httpReadTimeout,
+		WriteTimeout:      httpWriteTimeout,
+		IdleTimeout:       httpIdleTimeout,
+		MaxHeaderBytes:    64 * 1024,
+	}
+
+	serveLn := ln
+	if useTLS {
+		tlsCfg := s.tlsMgr.TLSServerConfig()
+		s.server.TLSConfig = tlsCfg
+		serveLn = tls.NewListener(ln, tlsCfg)
 	}
 
 	go func() {
-		log.Printf("[HTTPServer] Starting HTTP monitoring server on %s (TLS=%t)", s.addr, s.certFile != "" && s.keyFile != "")
-		var serveErr error
-		if s.certFile != "" && s.keyFile != "" {
-			serveErr = s.server.ServeTLS(ln, s.certFile, s.keyFile)
-		} else {
-			serveErr = s.server.Serve(ln)
-		}
+		slog.Info("starting monitoring HTTP server",
+			slog.String("addr", s.addr),
+			slog.Bool("tls", useTLS),
+			slog.Bool("auth", s.auth != nil && s.auth.Enabled()),
+			slog.Bool("pprof", s.pprofEnabled),
+			slog.Bool("otel_otlp", s.telemetry != nil && s.telemetry.OTLPEnabled()),
+		)
+		serveErr := s.server.Serve(serveLn)
 		if serveErr != nil && !strings.Contains(serveErr.Error(), "use of closed network connection") {
 			log.Printf("[HTTPServer] Server stopped with error: %v", serveErr)
 		}
@@ -86,13 +196,150 @@ func (s *HTTPServer) Start() error {
 	return nil
 }
 
-// Stop shut down the embedded HTTP server and closes its TCP listener socket.
+// Stop shuts down the embedded HTTP server, closes its TCP listener socket, and stops owned TLS watchers.
 func (s *HTTPServer) Stop() {
 	if s.server != nil {
 		_ = s.server.Close()
 	}
 	if s.ln != nil {
 		_ = s.ln.Close()
+	}
+	if s.ownsTLSMgr && s.tlsMgr != nil {
+		s.tlsMgr.Close()
+	}
+}
+
+type statusRecorder struct {
+	http.ResponseWriter
+	statusCode int
+}
+
+func (sr *statusRecorder) WriteHeader(code int) {
+	sr.statusCode = code
+	sr.ResponseWriter.WriteHeader(code)
+}
+
+func (s *HTTPServer) withObservability(route string, role AuthRole, useTLS bool, next http.HandlerFunc) http.HandlerFunc {
+	secured := func(w http.ResponseWriter, r *http.Request) {
+		setSecurityHeaders(w, useTLS)
+		next(w, r)
+	}
+	if s.auth != nil && s.auth.Enabled() {
+		secured = s.auth.WrapHTTP(role, secured)
+	}
+	return s.wrapTelemetryAndLog(route, secured)
+}
+
+func (s *HTTPServer) withLinkObservability(useTLS bool, next http.HandlerFunc) http.HandlerFunc {
+	readSecured := func(w http.ResponseWriter, r *http.Request) {
+		setSecurityHeaders(w, useTLS)
+		next(w, r)
+	}
+	adminSecured := func(w http.ResponseWriter, r *http.Request) {
+		setSecurityHeaders(w, useTLS)
+		next(w, r)
+	}
+	if s.auth != nil && s.auth.Enabled() {
+		readSecured = s.auth.WrapHTTP(RoleRead, readSecured)
+		adminSecured = s.auth.WrapHTTP(RoleAdmin, adminSecured)
+	}
+	return s.wrapTelemetryAndLog("/link", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost {
+			adminSecured(w, r)
+			return
+		}
+		readSecured(w, r)
+	})
+}
+
+func (s *HTTPServer) wrapTelemetryAndLog(route string, next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		start := time.Now()
+		ctx, span := s.telemetry.StartHTTPSpan(r, route)
+		defer span.End()
+
+		if sc := span.SpanContext(); sc.IsValid() {
+			w.Header().Set("X-Trace-ID", sc.TraceID().String())
+		} else {
+			tid := r.Header.Get("X-Request-ID")
+			if tid == "" {
+				tid = obs.NewTraceID()
+			}
+			ctx = obs.WithTraceID(ctx, tid)
+			w.Header().Set("X-Trace-ID", tid)
+		}
+
+		rec := &statusRecorder{ResponseWriter: w, statusCode: http.StatusOK}
+		next(rec, r.WithContext(ctx))
+
+		dur := time.Since(start)
+		span.SetAttributes(attribute.Int("http.response.status_code", rec.statusCode))
+		if rec.statusCode >= http.StatusInternalServerError {
+			span.SetStatus(codes.Error, http.StatusText(rec.statusCode))
+		}
+		s.telemetry.RecordHTTPRequest(ctx, r.Method, route, rec.statusCode, dur)
+
+		slog.DebugContext(ctx, "http request completed",
+			slog.String("method", r.Method),
+			slog.String("route", route),
+			slog.Int("status", rec.statusCode),
+			slog.Float64("duration_ms", float64(dur.Microseconds())/1000.0),
+			slog.String("remote_ip", extractRemoteIP(r.RemoteAddr)),
+		)
+	}
+}
+
+func (s *HTTPServer) collectPEPObservables() obs.PEPMetricsSnapshot {
+	var out obs.PEPMetricsSnapshot
+	for _, pep := range s.peps {
+		sessions := pep.GetSessions()
+		out.ActiveSessions += int64(len(sessions))
+		for _, sess := range sessions {
+			st := sess.GetMonitorStats()
+			out.TxBytesTotal += safeUint64ToInt64(st.TxBytes)
+			out.RxBytesTotal += safeUint64ToInt64(st.RxBytes)
+			out.TxPacketsTotal += safeUint64ToInt64(st.TxPackets)
+			out.RxPacketsTotal += safeUint64ToInt64(st.RxPackets)
+			out.RetransTotal += safeUint64ToInt64(st.TxRetransmissions)
+		}
+	}
+	if eng := s.firstHFEngine(); eng != nil {
+		snap := eng.Metrics.Snapshot()
+		link := eng.Link.Snapshot()
+		out.HF = &snap
+		out.Link = &link
+	}
+	return out
+}
+
+func safeUint64ToInt64(v uint64) int64 {
+	const maxI64 = uint64(1<<63 - 1)
+	if v > maxI64 {
+		return int64(maxI64)
+	}
+	// #nosec G115 -- clamped to math.MaxInt64 above
+	return int64(v)
+}
+
+func (s *HTTPServer) handleHealthz(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"status":         "ok",
+		"uptime_seconds": time.Since(s.startedAt).Seconds(),
+		"otel_otlp":      s.telemetry != nil && s.telemetry.OTLPEnabled(),
+	})
+}
+
+func setSecurityHeaders(w http.ResponseWriter, useTLS bool) {
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("X-Frame-Options", "DENY")
+	if useTLS {
+		w.Header().Set("Strict-Transport-Security", "max-age=31536000")
 	}
 }
 
@@ -177,6 +424,7 @@ func (s *HTTPServer) handleLinkControl(w http.ResponseWriter, r *http.Request) {
 			log.Printf("[HTTPServer] Failed to encode link state JSON: %v", err)
 		}
 	case http.MethodPost:
+		r.Body = http.MaxBytesReader(w, r.Body, httpMaxLinkBodyBytes)
 		var req linkControlPayload
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			http.Error(w, "Invalid JSON payload", http.StatusBadRequest)
@@ -198,8 +446,17 @@ func (s *HTTPServer) handleLinkControl(w http.ResponseWriter, r *http.Request) {
 		if req.ALEState != nil {
 			eng.Link.SetALEState(*req.ALEState, req.ALEChannel)
 		}
+		snap := eng.Link.Snapshot()
+		obs.Audit(r.Context(), "hf_link_control_updated",
+			slog.String("remote_ip", extractRemoteIP(r.RemoteAddr)),
+			slog.Int("effective_bps", snap.EffectiveBps),
+			slog.String("arq_state", string(snap.ARQState)),
+			slog.String("duplex_state", string(snap.DuplexState)),
+			slog.String("ale_state", string(snap.ALEState)),
+			slog.String("ale_channel", snap.ALEChannel),
+		)
 		w.Header().Set("Content-Type", "application/json")
-		if err := json.NewEncoder(w).Encode(eng.Link.Snapshot()); err != nil {
+		if err := json.NewEncoder(w).Encode(snap); err != nil {
 			log.Printf("[HTTPServer] Failed to encode updated link state JSON: %v", err)
 		}
 	default:
