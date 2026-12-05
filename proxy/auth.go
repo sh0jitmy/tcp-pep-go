@@ -16,12 +16,12 @@ package proxy
 
 import (
 	"bufio"
+	"crypto/pbkdf2"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/base64"
 	"errors"
-	"fmt"
 	"log"
 	"log/slog"
 	"net"
@@ -33,6 +33,12 @@ import (
 	"time"
 
 	"tcp-pep-go/obs"
+)
+
+const (
+	authSaltBytes        = 16
+	authDerivedKeyBytes  = 32
+	authPBKDF2Iterations = 100_000
 )
 
 // AuthRole represents the permission scope associated with an API key.
@@ -48,7 +54,7 @@ const (
 )
 
 type hashedKey struct {
-	digest [sha256.Size]byte
+	digest []byte
 	role   AuthRole
 }
 
@@ -67,10 +73,12 @@ type APIKeyConfig struct {
 	MaxFailuresPerMinute int
 }
 
-// APIKeyAuthenticator validates API keys using constant-time SHA-256 comparison,
-// supports overlapping multi-key hot reload on SIGHUP or file changes, and rate-limits brute-force attempts.
+// APIKeyAuthenticator validates API keys using salted PBKDF2-HMAC-SHA256 derivation and
+// constant-time comparison, supports overlapping multi-key hot reload on SIGHUP or file changes,
+// and rate-limits brute-force attempts.
 type APIKeyAuthenticator struct {
-	cfg APIKeyConfig
+	cfg  APIKeyConfig
+	salt []byte
 
 	mu          sync.RWMutex
 	keys        []hashedKey
@@ -106,8 +114,14 @@ func NewAPIKeyAuthenticator(cfg APIKeyConfig) (*APIKeyAuthenticator, error) {
 		cfg.MaxFailuresPerMinute = 20
 	}
 
+	salt := make([]byte, authSaltBytes)
+	if _, err := rand.Read(salt); err != nil {
+		return nil, errors.New("failed to generate authentication salt")
+	}
+
 	a := &APIKeyAuthenticator{
 		cfg:      cfg,
+		salt:     salt,
 		failures: make(map[string][]time.Time),
 	}
 
@@ -143,7 +157,11 @@ func (a *APIKeyAuthenticator) Reload() error {
 	var parsed []hashedKey
 
 	for _, raw := range a.cfg.StaticKeys {
-		if hk, ok := parseKeySpec(raw); ok {
+		hk, ok, err := a.parseKeySpec(raw)
+		if err != nil {
+			return err
+		}
+		if ok {
 			parsed = append(parsed, hk)
 		}
 	}
@@ -153,31 +171,31 @@ func (a *APIKeyAuthenticator) Reload() error {
 		if _, err := os.Stat(a.cfg.KeyFile); errors.Is(err, os.ErrNotExist) && a.cfg.AutoInit {
 			generated, genErr := generateRandomAPIKey()
 			if genErr != nil {
-				return fmt.Errorf("auto-generate API key: %w", genErr)
+				return errors.New("failed to auto-generate API key")
 			}
 			if err := os.MkdirAll(filepath.Dir(a.cfg.KeyFile), 0o700); err != nil {
-				return fmt.Errorf("create API key directory: %w", err)
+				return errors.New("failed to create API key directory")
 			}
 			content := "# Auto-generated tcp-pep-go API key file (0600).\n" +
 				"# Add a new line for zero-downtime key rotation, then remove the old line after clients migrate.\n" +
 				"# Optional prefixes: 'read:<key>' (read-only) or 'admin:<key>' (full control).\n" +
 				"admin:" + generated + "\n"
 			if err := writeFileAtomic(a.cfg.KeyFile, []byte(content), 0o600); err != nil {
-				return fmt.Errorf("write auto-generated API key file: %w", err)
+				return errors.New("failed to write auto-generated API key file")
 			}
-			log.Printf("[Auth] Auto-initialized API key file at %s (permissions 0600). Distribute the key securely to monitoring clients.", a.cfg.KeyFile)
+			log.Println("[Auth] Auto-initialized API key file (permissions 0600). Distribute the key securely to monitoring clients.")
 		}
 
 		info, err := os.Stat(a.cfg.KeyFile)
 		if err != nil {
-			return fmt.Errorf("stat API key file %s: %w", a.cfg.KeyFile, err)
+			return errors.New("failed to stat configured API key file")
 		}
 		if info.Mode().Perm()&0o077 != 0 {
-			log.Printf("[Auth] WARNING: API key file %s has overly permissive mode %o (recommended: 0600)", a.cfg.KeyFile, info.Mode().Perm())
+			log.Printf("[Auth] WARNING: configured API key file has overly permissive mode %o (recommended: 0600)", info.Mode().Perm())
 		}
 		modTime = info.ModTime()
 
-		fileKeys, err := loadKeysFromFile(a.cfg.KeyFile)
+		fileKeys, err := a.loadKeysFromFile(a.cfg.KeyFile)
 		if err != nil {
 			return err
 		}
@@ -207,14 +225,14 @@ func (a *APIKeyAuthenticator) maybeReloadFromFile() {
 		return
 	}
 	if err := a.Reload(); err != nil {
-		log.Printf("[Auth] Hot-reload of %s failed (keeping active keys): %v", a.cfg.KeyFile, err)
+		log.Println("[Auth] Hot-reload of configured API key file failed (keeping active keys)")
 	} else {
-		log.Printf("[Auth] Hot-reloaded %d API key(s) from %s", a.KeyCount(), a.cfg.KeyFile)
+		log.Printf("[Auth] Hot-reloaded %d API key(s) from configured key file", a.KeyCount())
 	}
 }
 
-// Authenticate validates candidate against all active keys using constant-time comparison.
-// Returns the highest matching AuthRole and true if valid.
+// Authenticate validates candidate against all active keys using PBKDF2-HMAC-SHA256
+// and constant-time comparison. Returns the highest matching AuthRole and true if valid.
 func (a *APIKeyAuthenticator) Authenticate(candidate string) (AuthRole, bool) {
 	if a == nil {
 		return RoleAdmin, true
@@ -233,10 +251,13 @@ func (a *APIKeyAuthenticator) Authenticate(candidate string) (AuthRole, bool) {
 		return RoleNone, false
 	}
 
-	candHash := sha256.Sum256([]byte(candidate))
+	candDigest, err := a.deriveKeyDigest(candidate)
+	if err != nil {
+		return RoleNone, false
+	}
 	matchedRole := RoleNone
 	for _, k := range keys {
-		if subtle.ConstantTimeCompare(candHash[:], k.digest[:]) == 1 {
+		if subtle.ConstantTimeCompare(candDigest, k.digest) == 1 {
 			if k.role > matchedRole {
 				matchedRole = k.role
 			}
@@ -356,10 +377,14 @@ func (a *APIKeyAuthenticator) WrapHTTP(requiredRole AuthRole, next http.HandlerF
 	}
 }
 
-func parseKeySpec(raw string) (hashedKey, bool) {
+func (a *APIKeyAuthenticator) deriveKeyDigest(secret string) ([]byte, error) {
+	return pbkdf2.Key(sha256.New, secret, a.salt, authPBKDF2Iterations, authDerivedKeyBytes)
+}
+
+func (a *APIKeyAuthenticator) parseKeySpec(raw string) (hashedKey, bool, error) {
 	line := strings.TrimSpace(raw)
 	if line == "" || strings.HasPrefix(line, "#") {
-		return hashedKey{}, false
+		return hashedKey{}, false, nil
 	}
 	role := RoleAdmin
 	secret := line
@@ -372,31 +397,39 @@ func parseKeySpec(raw string) (hashedKey, bool) {
 		secret = strings.TrimSpace(strings.TrimPrefix(line, "admin:"))
 	}
 	if secret == "" {
-		return hashedKey{}, false
+		return hashedKey{}, false, nil
+	}
+	digest, err := a.deriveKeyDigest(secret)
+	if err != nil {
+		return hashedKey{}, false, errors.New("failed to derive API key digest")
 	}
 	return hashedKey{
-		digest: sha256.Sum256([]byte(secret)),
+		digest: digest,
 		role:   role,
-	}, true
+	}, true, nil
 }
 
-func loadKeysFromFile(path string) ([]hashedKey, error) {
+func (a *APIKeyAuthenticator) loadKeysFromFile(path string) ([]hashedKey, error) {
 	//nolint:gosec
 	f, err := os.Open(path)
 	if err != nil {
-		return nil, fmt.Errorf("open API key file %s: %w", path, err)
+		return nil, errors.New("failed to open configured API key file")
 	}
 	defer func() { _ = f.Close() }()
 
 	var keys []hashedKey
 	scanner := bufio.NewScanner(f)
 	for scanner.Scan() {
-		if hk, ok := parseKeySpec(scanner.Text()); ok {
+		hk, ok, parseErr := a.parseKeySpec(scanner.Text())
+		if parseErr != nil {
+			return nil, parseErr
+		}
+		if ok {
 			keys = append(keys, hk)
 		}
 	}
 	if err := scanner.Err(); err != nil {
-		return nil, fmt.Errorf("read API key file %s: %w", path, err)
+		return nil, errors.New("failed to read configured API key file")
 	}
 	return keys, nil
 }

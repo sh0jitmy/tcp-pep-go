@@ -55,8 +55,8 @@ func run() error {
 	httpTLSAuto := flag.Bool("http-tls-auto", true, "Auto-generate and auto-renew ECDSA self-signed TLS cert for on-premise HTTPS when -http-cert/-http-key are unset")
 	httpTLSDir := flag.String("http-tls-dir", "", "Directory to persist auto-generated TLS cert/key (0600) across restarts")
 	httpTLSHosts := flag.String("http-tls-hosts", "", "Comma-separated extra DNS names or IP addresses for auto-generated TLS cert SANs")
-	apiKeyFile := flag.String("api-key-file", "", "Path to multi-key API key file (supports overlapping keys, read:/admin: scopes, hot-reload on SIGHUP/mtime)")
-	apiKeyAutoInit := flag.Bool("api-key-auto-init", true, "Auto-generate an initial 256-bit API key file (0600) when -api-key-file does not exist")
+	authFilePath := flag.String("api-key-file", "", "Path to multi-key API key file (supports overlapping keys, read:/admin: scopes, hot-reload on SIGHUP/mtime)")
+	authFileAutoInit := flag.Bool("api-key-auto-init", true, "Auto-generate an initial 256-bit API key file (0600) when -api-key-file does not exist")
 	allowInsecureMonitor := flag.Bool("allow-insecure-monitor", false, "Allow non-loopback monitor endpoints without TLS and API key authentication (not recommended)")
 	pprofEnable := flag.Bool("pprof-enable", false, "Enable RoleAdmin-protected /debug/pprof/* profiling on the monitoring server")
 
@@ -184,7 +184,7 @@ func run() error {
 	}
 
 	// Initialize monitoring security components (API key auth & on-premise auto-managed TLS)
-	monitorAuth, err := initMonitorAuth(*apiKeyFile, *apiKeyAutoInit)
+	monitorAuth, err := initMonitorAuth(*authFilePath, *authFileAutoInit)
 	if err != nil {
 		return fmt.Errorf("monitor auth initialization failed: %w", err)
 	}
@@ -283,7 +283,7 @@ func run() error {
 			}
 			if monitorAuth != nil {
 				if err := monitorAuth.Reload(); err != nil {
-					log.Printf("[PEP Main] API key reload failed (keeping active keys): %v", err)
+					log.Println("[PEP Main] API key reload failed (keeping active keys)")
 				} else if monitorAuth.Enabled() {
 					log.Printf("[PEP Main] Reloaded %d monitoring API key(s).", monitorAuth.KeyCount())
 				}
