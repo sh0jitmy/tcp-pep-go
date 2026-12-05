@@ -15,12 +15,17 @@
 package proxy
 
 import (
+	"context"
+	"crypto/tls"
 	"fmt"
 	"log"
+	"log/slog"
 	"net"
 	"path"
 	"strconv"
 	"strings"
+
+	"tcp-pep-go/obs"
 
 	"github.com/tidwall/redcon"
 )
@@ -28,10 +33,13 @@ import (
 // RedisServer implements the built-in, lightweight Redis-protocol compatible server
 // to expose live PEP statistics on-demand.
 type RedisServer struct {
-	addr   string
-	server *redcon.Server
-	peps   []PEPInstance
-	ln     net.Listener
+	addr      string
+	server    *redcon.Server
+	peps      []PEPInstance
+	ln        net.Listener
+	auth      *APIKeyAuthenticator
+	tlsMgr    *TLSManager
+	telemetry *obs.Telemetry
 }
 
 // PEPInstance defines the interface required by the Redis server to query live session metrics.
@@ -47,6 +55,21 @@ func NewRedisServer(addr string, peps ...PEPInstance) *RedisServer {
 	}
 }
 
+// SetAuthenticator enables Redis AUTH command authentication using APIKeyAuthenticator before Start().
+func (s *RedisServer) SetAuthenticator(auth *APIKeyAuthenticator) {
+	s.auth = auth
+}
+
+// SetTLSManager enables TLS 1.2+ transport encryption for the embedded Redis listener before Start().
+func (s *RedisServer) SetTLSManager(mgr *TLSManager) {
+	s.tlsMgr = mgr
+}
+
+// SetTelemetry attaches OpenTelemetry metrics for recording Redis auth security counters.
+func (s *RedisServer) SetTelemetry(t *obs.Telemetry) {
+	s.telemetry = t
+}
+
 // Start listens on the configured address and runs the embedded RESP protocol handler loop.
 func (s *RedisServer) Start() error {
 	ln, err := net.Listen("tcp", s.addr)
@@ -56,11 +79,17 @@ func (s *RedisServer) Start() error {
 	s.ln = ln
 	s.addr = ln.Addr().String()
 
+	serveLn := ln
+	if s.tlsMgr != nil {
+		serveLn = tls.NewListener(ln, s.tlsMgr.TLSServerConfig())
+	}
+
 	server := redcon.NewServer("", s.handleCommand, nil, nil)
 	s.server = server
 	go func() {
-		log.Printf("[RedisServer] Starting embedded Redis server on %s", s.addr)
-		if err := server.Serve(ln); err != nil {
+		log.Printf("[RedisServer] Starting embedded Redis server on %s (TLS=%t, Auth=%t)",
+			s.addr, s.tlsMgr != nil, s.auth != nil && s.auth.Enabled())
+		if err := server.Serve(serveLn); err != nil {
 			if !strings.Contains(err.Error(), "use of closed network connection") {
 				log.Printf("[RedisServer] Server stopped with error: %v", err)
 			}
@@ -93,14 +122,35 @@ func (s *RedisServer) handleCommand(conn redcon.Conn, cmd redcon.Command) {
 	if len(cmd.Args) == 0 {
 		return
 	}
-	switch strings.ToLower(string(cmd.Args[0])) {
+	cmdName := strings.ToLower(string(cmd.Args[0]))
+
+	if cmdName == "auth" {
+		s.handleAuth(conn, cmd)
+		return
+	}
+	if cmdName == "quit" {
+		conn.WriteString("OK")
+		_ = conn.Close()
+		return
+	}
+	if s.auth != nil && s.auth.Enabled() {
+		authed, _ := conn.Context().(bool)
+		if !authed {
+			s.telemetry.RecordAuthFailure(context.Background(), "redis", "unauthenticated")
+			obs.Audit(context.Background(), "redis_auth_required",
+				slog.String("remote_ip", extractRemoteIP(conn.RemoteAddr())),
+				slog.String("command", cmdName),
+			)
+			conn.WriteError("NOAUTH Authentication required.")
+			return
+		}
+	}
+
+	switch cmdName {
 	default:
 		conn.WriteError("ERR unknown command '" + string(cmd.Args[0]) + "'")
 	case "ping":
 		conn.WriteString("PONG")
-	case "quit":
-		conn.WriteString("OK")
-		_ = conn.Close()
 	case "keys":
 		if len(cmd.Args) < 2 {
 			conn.WriteError("ERR wrong number of arguments for 'keys' command")
@@ -276,4 +326,37 @@ func (s *RedisServer) handleCommand(conn redcon.Conn, cmd redcon.Command) {
 		conn.WriteBulkString("last_active")
 		conn.WriteBulkString(stats.LastActive)
 	}
+}
+
+func (s *RedisServer) handleAuth(conn redcon.Conn, cmd redcon.Command) {
+	if s.auth == nil || !s.auth.Enabled() {
+		conn.SetContext(true)
+		conn.WriteString("OK")
+		return
+	}
+	if len(cmd.Args) < 2 || len(cmd.Args) > 3 {
+		conn.WriteError("ERR wrong number of arguments for 'auth' command")
+		return
+	}
+	if s.auth.CheckRateLimit(conn.RemoteAddr()) {
+		s.telemetry.RecordAuthFailure(context.Background(), "redis", "rate_limited")
+		obs.Audit(context.Background(), "redis_auth_rate_limited",
+			slog.String("remote_ip", extractRemoteIP(conn.RemoteAddr())),
+		)
+		conn.WriteError("ERR too many authentication failures, try again later")
+		return
+	}
+	// Support both AUTH <password> and Redis 6 ACL style AUTH <username> <password>.
+	candidate := string(cmd.Args[len(cmd.Args)-1])
+	if _, ok := s.auth.Authenticate(candidate); !ok {
+		s.auth.RecordFailure(conn.RemoteAddr())
+		s.telemetry.RecordAuthFailure(context.Background(), "redis", "invalid_key")
+		obs.Audit(context.Background(), "redis_auth_failed",
+			slog.String("remote_ip", extractRemoteIP(conn.RemoteAddr())),
+		)
+		conn.WriteError("WRONGPASS invalid username-password pair or user is disabled.")
+		return
+	}
+	conn.SetContext(true)
+	conn.WriteString("OK")
 }
