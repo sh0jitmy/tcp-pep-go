@@ -1,13 +1,15 @@
 # TCP-PEP-GO: Adaptive FEC & Hybrid ARQ Accelerator for Ad-hoc Narrowband Networks
 
+> English | [日本語](README_JA.md)
+
 [![Go Reference](https://pkg.go.dev/badge/github.com/sh0jitmy/tcp-pep-go.svg)](https://pkg.go.dev/github.com/sh0jitmy/tcp-pep-go)
 [![Go Test Status](https://github.com/sh0jitmy/tcp-pep-go/actions/workflows/test.yml/badge.svg)](https://github.com/sh0jitmy/tcp-pep-go/actions/workflows/test.yml)
 [![Go Report Card](https://goreportcard.com/badge/github.com/sh0jitmy/tcp-pep-go)](https://goreportcard.com/report/github.com/sh0jitmy/tcp-pep-go)
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](https://opensource.org/licenses/Apache-2.0)
 
-TCP-PEP-GO is a high-performance TCP Performance Enhancing Proxy (PEP) daemon written in Go, specifically optimized for high-packet-loss, high-latency, and narrowband wireless ad-hoc networks.
+TCP-PEP-GO is a high-performance TCP Performance Enhancing Proxy (PEP) daemon written in Go, specifically optimized for high-packet-loss, high-latency, and narrowband wireless ad-hoc networks (including HF-IP links).
 
-It features transparent TCP interception, Reed-Solomon Forward Error Correction (RS-FEC), Hybrid ARQ (NAK-based retransmission), dynamic adaptive parity sizing via Link Quality Reports (LQR), and a token-bucket traffic shaper customizable for different MAC layer architectures (CSMA, TDMA, WTRP).
+It features transparent TCP interception, Reed-Solomon Forward Error Correction (RS-FEC), Hybrid ARQ (NAK-based retransmission), dynamic adaptive parity sizing via Link Quality Reports (LQR), a token-bucket traffic shaper customizable for different MAC layer architectures (CSMA, TDMA, WTRP), an optional HF-IP PEP optimization engine, and hardened on-premise HTTPS/Redis monitoring with OpenTelemetry observability.
 
 ## Key Features
 
@@ -20,7 +22,24 @@ It features transparent TCP interception, Reed-Solomon Forward Error Correction 
    - Instantly triggers target packet NAK retransmissions for missing sequence numbers before waiting for TCP timeouts.
 4. **Token-Bucket Traffic Shaper**: Paces packet bursts to prevent congestion and queuing delays at the bottleneck radio link.
 5. **Dynamic Routing Config & SIGHUP Reload**: Manages Client-to-Server PEP mappings via CIDR/subnets in a YAML file, with hot-reloading support upon SIGHUP.
-6. **Built-in Redis Monitoring Server**: Embeds a Redis-protocol-compatible RESP server inside the daemon. You can query real-time stream status, parity size, and traffic stats using any standard Redis client (like `redis-cli`) without deploying an external database.
+6. **HF-IP PEP Optimization Mode (`-hf-enable`)**:
+   - Tailored for ultra-narrowband / high-RTT HF-IP links (e.g., 2.4–9.6 kbps, 2–5 s RTT, half-duplex/ALE link-down windows).
+   - Provides payload coalescing, adaptive compression with negative-gain bypass, stateful delta encoding, local surrogate cache, QoS priority + TTL queue management, half-duplex TX scheduling, and `red`/`black` security boundary support.
+7. **Hardened On-Premise Monitoring (HTTPS + API Key & Redis Auth/TLS)**:
+   - Embeds both an HTTPS JSON monitoring/control API (`/stats`, `/metrics/hf`, `/link`, `/healthz`) and a Redis-protocol-compatible RESP server (`127.0.0.1` loopback-only by default).
+   - Zero-touch auto-managed ECDSA P-256 TLS with automatic renewal, overlapping multi-key API auth (`read:` / `admin:` scopes), fail-closed non-loopback guards, and zero-downtime `SIGHUP` reload.
+8. **OpenTelemetry (OTLP/HTTP) & Rotatable Structured Logging**:
+   - Exports W3C `traceparent`-correlated traces and PEP/HF/Auth/Runtime metrics over OTLP/HTTP.
+   - Emits `log/slog` structured/audit logs with built-in size/backup/age rotation, gzip compression, and `SIGHUP` log reopen.
+
+---
+
+## Documentation
+
+| Document | English | 日本語 |
+| :--- | :---: | :---: |
+| **Core Architecture & Functional Design** (UDP encapsulation, Adaptive RS-FEC, HARQ, Shaper) | [design.md](design.md) | [design_ja.md](design_ja.md) |
+| **HF-IP PEP Design Specification & Traceability Matrix** (FR/NFR, wire extensions, evaluation) | [docs/hf_pep_design_and_traceability.md](docs/hf_pep_design_and_traceability.md) | [docs/hf_pep_design_and_traceability_ja.md](docs/hf_pep_design_and_traceability_ja.md) |
 
 ---
 
@@ -29,10 +48,11 @@ It features transparent TCP interception, Reed-Solomon Forward Error Correction 
 ```mermaid
 graph LR
     App[TCP Client] <-->|TCP Interception| CPEP[Client-PEP]
-    CPEP <-->|Paced RS-FEC + HARQ over UDP| SPEP[Server-PEP]
+    CPEP <-->|Paced RS-FEC + HARQ / HF-IP over UDP| SPEP[Server-PEP]
     SPEP <-->|TCP Relay| Srv[Target TCP Server]
     
-    Monitor[redis-cli / Grafana] <-->|RESP protocol| CPEP
+    Monitor[curl / redis-cli / Dashboard] <-->|HTTPS + API Key / RESP| CPEP
+    CPEP -->|OTLP/HTTP Traces & Metrics| OTel[OpenTelemetry Collector]
 ```
 
 ---
@@ -40,7 +60,7 @@ graph LR
 ## Installation & Build
 
 ### Prerequisites
-- Go 1.25 or later
+- Go 1.26 or later
 
 ### Building the Daemon
 Use the provided `Makefile` to build and test:
@@ -53,13 +73,22 @@ make build
 make test
 ```
 
-### Static Analysis & Vulnerability Scan
+### Static Analysis, License & Vulnerability Checks
 ```bash
+# Run Apache 2.0 license header check
+make license-check
+
 # Run golangci-lint
 make lintcheck
 
+# Run staticcheck
+make staticcheck
+
 # Run govulncheck dependency vulnerability scans
 make vulncheck
+
+# Run all checks and tests together
+make check
 ```
 
 ---
@@ -124,6 +153,15 @@ The PEP daemon supports the following command-line flags:
 | `-otel-service-name` | string | `tcp-pep-go` | OpenTelemetry `service.name` resource attribute. |
 | `-otel-insecure` | bool | `false` | Use plain HTTP for OTLP/HTTP export (e.g., localhost collector). |
 | `-otel-export-interval` | duration | `15s` | Periodic OpenTelemetry metric export interval. |
+| `-hf-enable` | bool | `false` | Enable HF-IP PEP optimizations (coalescing, adaptive compression, delta transfer, QoS/TTL, link/ALE control). |
+| `-hf-boundary` | string | `red` | Security boundary mode in HF mode: `red` (cleartext optimization) or `black` (ciphertext bypass). |
+| `-hf-coalesce-ms` | int | `60` | Maximum hold time in ms for HF payload coalescing (`0` to disable). |
+| `-hf-compress` | bool | `true` | Enable adaptive payload compression with negative-gain bypass in HF mode. |
+| `-hf-delta` | bool | `true` | Enable stateful delta transfer in HF mode. |
+| `-hf-cache` | bool | `false` | Enable client-side local surrogate cache in HF mode. |
+| `-hf-half-duplex` | bool | `false` | Enable half-duplex TX opportunity scheduling in HF mode. |
+| `-max-sessions` | int | `64` | Maximum concurrent PEP sessions in HF mode. |
+| `-max-buffer-bytes` | int64 | `2097152` | Maximum total HF queue buffer size in bytes (default: 2 MiB). |
 
 ---
 
@@ -152,7 +190,8 @@ Start the PEP daemon on the client side (intercepting transparently redirected T
   -bandwidth 128000 \
   -fec-k 5 \
   -fec-m 2 \
-  -redis-addr :6379
+  -redis-addr 127.0.0.1:6379 \
+  -http-addr 127.0.0.1:8080
 ```
 
 ---
@@ -337,4 +376,4 @@ $ redis-cli KEYS "*"
 
 ## License
 
-This project is licensed under the Apache License, Version 2.0. See [LICENSE](file:///Users/shjtmy/gravity/tcp-pep/LICENSE) for the full license text.
+This project is licensed under the Apache License, Version 2.0. See [LICENSE](LICENSE) for the full license text.
