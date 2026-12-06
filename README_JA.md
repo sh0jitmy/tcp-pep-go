@@ -1,13 +1,15 @@
 # TCP-PEP-GO ナローバンド・無線アドホック回線向け 動的適応FEC & ハイブリッドARQ アクセラレータ
 
+> [English](README.md) | 日本語
+
 [![Go Reference](https://pkg.go.dev/badge/github.com/sh0jitmy/tcp-pep-go.svg)](https://pkg.go.dev/github.com/sh0jitmy/tcp-pep-go)
 [![Go Test Status](https://github.com/sh0jitmy/tcp-pep-go/actions/workflows/test.yml/badge.svg)](https://github.com/sh0jitmy/tcp-pep-go/actions/workflows/test.yml)
 [![Go Report Card](https://goreportcard.com/badge/github.com/sh0jitmy/tcp-pep-go)](https://goreportcard.com/report/github.com/sh0jitmy/tcp-pep-go)
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](https://opensource.org/licenses/Apache-2.0)
 
-TCP-PEP-GOは、高パケットロス、高遅延、および帯域制限のある無線アドホックネットワーク向けに最適化された、Go言語製の高性能 TCP Performance Enhancing Proxy (PEP) デーモンです。
+TCP-PEP-GOは、高パケットロス、高遅延、および帯域制限のある無線アドホックネットワーク（HF-IP 回線を含む）向けに最適化された、Go言語製の高性能 TCP Performance Enhancing Proxy (PEP) デーモンです。
 
-透過的なTCPインターセプト、Reed-Solomon 消失訂正 (RS-FEC)、ハイブリッドARQ (NAKベースの即時再送)、リンク品質フィードバック (LQR) によるパリティ数の動的適応、および各種MAC層のバースト特性に合わせて制御可能なトラフィックシェーパを備えています。
+透過的なTCPインターセプト、Reed-Solomon 消失訂正 (RS-FEC)、ハイブリッドARQ (NAKベースの即時再送)、リンク品質フィードバック (LQR) によるパリティ数の動的適応、各種MAC層のバースト特性に合わせて制御可能なトラフィックシェーパ、HF-IP PEP 最適化エンジン、さらにオンプレミス向けのセキュアな HTTPS/Redis 監視および OpenTelemetry 可観測性機能を備えています。
 
 ## 主な機能
 
@@ -20,7 +22,24 @@ TCP-PEP-GOは、高パケットロス、高遅延、および帯域制限のあ�
    - 受信側でパケット抜けを検知すると、TCPのタイムアウトを待つことなく、即時に該当シーケンス番号に対する NAK 再送要求を送信側に返送し、即時補填を行います。
 4. **トークンバケットトラフィックシェーパ**: パケットのバースト送信を抑制・平滑化し、物理無線リンクのキュー溢れによる遅延暴発や擬似ドロップを防ぎます。
 5. **動的ルーティング & SIGHUP リロード**: 対向PEPへのマッピング（IPアドレスやCIDRサブネット）を YAML 形式で管理し、`SIGHUP` シグナルを受信することで無停止で設定を動的リロードできます。
-6. **内蔵 Redis モニタリングサーバー**: デーモン内に Redis プロトコル (RESP) 互換のインメモリサーバーを内蔵しています。外部のRedisデータベースをデプロイ・管理することなく、`redis-cli` などの標準ツールを用いてリアルタイムのセッション統計やパリティ数、通信量を直接クエリで取得できます。
+6. **HF-IP PEP 最適化モード (`-hf-enable`)**:
+   - 超狭帯域・高遅延の HF-IP 回線（2.4〜9.6 kbps、2〜5 秒 RTT、半二重／ALE 断続リンク）向けに設計されています。
+   - ペイロード結合、負の圧縮ゲイン自動バイパス付き適応圧縮、ステートフル差分転送、クライアント側ローカルキャッシュ、QoS 優先度＋TTL キュー管理、半二重送信スケジューリング、および `red`/`black` セキュリティ境界切替に対応します。
+7. **オンプレミス向け高セキュリティ監視 (HTTPS + APIキー & Redis AUTH/TLS)**:
+   - HTTPS JSON 監視・制御 API（`/stats`, `/metrics/hf`, `/link`, `/healthz`）および Redis 互換 RESP サーバーを内蔵しています（デフォルトは `127.0.0.1` ループバック限定）。
+   - 手間ゼロの ECDSA P-256 自動生成・期限前自動更新 TLS、複数キー併存による無停止ローテーション（`read:` / `admin:` 権限分離）、非ループバック時のフェイルクローズ、および `SIGHUP` 無停止リロードを備えます。
+8. **OpenTelemetry (OTLP/HTTP) ＆ ローテーション対応構造化ログ**:
+   - W3C `traceparent` 伝搬付きトレースおよび PEP/HF/Auth/Runtime メトリクスを OTLP/HTTP でエクスポートします。
+   - `log/slog` ベースの構造化ログ／監査ログを、サイズ・世代・日数ローテーション、gzip 圧縮、および `SIGHUP` 再オープン対応で出力します。
+
+---
+
+## ドキュメント
+
+| ドキュメント | English | 日本語 |
+| :--- | :---: | :---: |
+| **コアアーキテクチャ・機能設計書**（UDPカプセル化、適応RS-FEC、HARQ、シェーパ） | [design.md](design.md) | [design_ja.md](design_ja.md) |
+| **HF-IP PEP 設計仕様書＆トレーサビリティマトリクス**（FR/NFR、プロトコル拡張、評価） | [docs/hf_pep_design_and_traceability.md](docs/hf_pep_design_and_traceability.md) | [docs/hf_pep_design_and_traceability_ja.md](docs/hf_pep_design_and_traceability_ja.md) |
 
 ---
 
@@ -29,10 +48,11 @@ TCP-PEP-GOは、高パケットロス、高遅延、および帯域制限のあ�
 ```mermaid
 graph LR
     App[TCP クライアント] <-->|TCP 透過インターセプト| CPEP[Client-PEP]
-    CPEP <-->|帯域制御 RS-FEC + HARQ over UDP| SPEP[Server-PEP]
+    CPEP <-->|帯域制御 RS-FEC + HARQ / HF-IP over UDP| SPEP[Server-PEP]
     SPEP <-->|TCP 中継・終端| Srv[宛先 TCP サーバー]
     
-    Monitor[redis-cli / Grafana] <-->|RESP プロトコル| CPEP
+    Monitor[curl / redis-cli / ダッシュボード] <-->|HTTPS + API Key / RESP| CPEP
+    CPEP -->|OTLP/HTTP トレース & メトリクス| OTel[OpenTelemetry Collector]
 ```
 
 ---
@@ -40,7 +60,7 @@ graph LR
 ## インストールとビルド
 
 ### 動作環境
-- Go 1.25 以上
+- Go 1.26 以上
 
 ### ビルド手順
 `Makefile` が提供されており、ビルドやテストが容易に実行できます。
@@ -53,13 +73,22 @@ make build
 make test
 ```
 
-### 静的解析と脆弱性チェック
+### 静的解析・ライセンス・脆弱性チェック
 ```bash
+# Apache 2.0 ライセンスヘッダー検査
+make license-check
+
 # golangci-lint の実行
 make lintcheck
 
+# staticcheck の実行
+make staticcheck
+
 # govulncheck 脆弱性スキャン
 make vulncheck
+
+# 全チェックとテストを一括実行
+make check
 ```
 
 ---
@@ -124,6 +153,15 @@ kill -HUP <TCP_PEP_DAEMONのプロセスID>
 | `-otel-service-name` | string | `tcp-pep-go` | OpenTelemetry の `service.name` リソース属性。 |
 | `-otel-insecure` | bool | `false` | OTLP/HTTP 送信に平文 HTTP を使用（ローカル Collector 向け）。 |
 | `-otel-export-interval` | duration | `15s` | OpenTelemetry メトリクスの定期エクスポート間隔。 |
+| `-hf-enable` | bool | `false` | HF-IP PEP 最適化機能（ペイロード結合・適応圧縮・差分転送・QoS/TTL・リンク/ALE制御）を有効化。 |
+| `-hf-boundary` | string | `red` | HF モードのセキュリティ境界: `red`（平文最適化）または `black`（暗号文バイパス）。 |
+| `-hf-coalesce-ms` | int | `60` | HF ペイロード結合の最大待機時間（ms）。`0` で無効化。 |
+| `-hf-compress` | bool | `true` | HF モードで負の圧縮ゲイン自動バイパス付き適応圧縮を有効化。 |
+| `-hf-delta` | bool | `true` | HF モードでステートフル差分転送を有効化。 |
+| `-hf-cache` | bool | `false` | HF モードでクライアント側ローカルサロゲートキャッシュを有効化。 |
+| `-hf-half-duplex` | bool | `false` | HF モードで半二重送信機会スケジューリングを有効化。 |
+| `-max-sessions` | int | `64` | HF モードでの最大同時 PEP セッション数。 |
+| `-max-buffer-bytes` | int64 | `2097152` | HF キューの総バッファ上限（バイト、デフォルト: 2 MiB）。 |
 
 ---
 
@@ -152,8 +190,8 @@ TCPトラフィックを透過的にインターセプトするホストで起�
   -bandwidth 128000 \
   -fec-k 5 \
   -fec-m 2 \
-  -redis-addr :6379 \
-  -http-addr :8080
+  -redis-addr 127.0.0.1:6379 \
+  -http-addr 127.0.0.1:8080
 ```
 
 ---
@@ -352,4 +390,4 @@ $ redis-cli KEYS "*"
 
 ## ライセンス
 
-本プロジェクトは Apache License, Version 2.0 の下で提供されています。詳細は [LICENSE](file:///Users/shjtmy/gravity/tcp-pep/LICENSE) を参照してください。
+本プロジェクトは Apache License, Version 2.0 の下で提供されています。詳細は [LICENSE](LICENSE) を参照してください。
