@@ -27,7 +27,7 @@ It features transparent TCP interception, Reed-Solomon Forward Error Correction 
    - Provides payload coalescing, adaptive compression with negative-gain bypass, stateful delta encoding, local surrogate cache, QoS priority + TTL queue management, half-duplex TX scheduling, and `red`/`black` security boundary support.
 7. **Hardened On-Premise Monitoring (HTTPS + API Key & Redis Auth/TLS)**:
    - Embeds both an HTTPS JSON monitoring/control API (`/stats`, `/metrics/hf`, `/link`, `/healthz`) and a Redis-protocol-compatible RESP server (`127.0.0.1` loopback-only by default).
-   - Zero-touch auto-managed ECDSA P-256 TLS with automatic renewal, overlapping multi-key API auth (`read:` / `admin:` scopes), fail-closed non-loopback guards, and zero-downtime `SIGHUP` reload.
+   - Zero-touch auto-managed RSA (3072-bit+) TLS with automatic renewal, overlapping multi-key API auth (`read:` / `admin:` scopes), fail-closed non-loopback guards, and zero-downtime `SIGHUP` reload.
 8. **OpenTelemetry (OTLP/HTTP) & Rotatable Structured Logging**:
    - Exports W3C `traceparent`-correlated traces and PEP/HF/Auth/Runtime metrics over OTLP/HTTP.
    - Emits `log/slog` structured/audit logs with built-in size/backup/age rotation, gzip compression, and `SIGHUP` log reopen.
@@ -134,9 +134,10 @@ The PEP daemon supports the following command-line flags:
 | `-http-addr` | string | `127.0.0.1:8080` | Address of the embedded HTTP/HTTPS monitoring server (loopback-only by default). Set to empty string to disable. |
 | `-http-cert` | string | `""` | Path to external TLS certificate file (.crt) for HTTPS monitoring (supports zero-downtime hot reload). |
 | `-http-key` | string | `""` | Path to external TLS private key file (.key) for HTTPS monitoring. Must be provided alongside `-http-cert`. |
-| `-http-tls-auto` | bool | `true` | Auto-generate and auto-renew an ECDSA P-256 self-signed TLS certificate for on-premise HTTPS when `-http-cert`/`-http-key` are unset. |
+| `-http-tls-auto` | bool | `true` | Auto-generate and auto-renew an RSA (>= 3072-bit) self-signed TLS certificate for on-premise HTTPS when `-http-cert`/`-http-key` are unset. |
 | `-http-tls-dir` | string | `""` | Directory to persist the auto-generated TLS cert/key (`0600`) across restarts so clients can pin its SHA-256 fingerprint. |
 | `-http-tls-hosts` | string | `""` | Comma-separated extra DNS names or IP addresses added to the auto-generated certificate SANs. |
+| `-http-tls-key-bits` | int | `3072` | RSA key size in bits for auto-generated TLS certificates (minimum `3072`, e.g. `3072` or `4096`). |
 | `-api-key-file` | string | `""` | Path to multi-key API key file (supports overlapping keys, `read:`/`admin:` scopes, SIGHUP/mtime hot reload). Env vars `TCP_PEP_API_KEY` / `TCP_PEP_API_KEYS` are also supported. |
 | `-api-key-auto-init` | bool | `true` | Auto-generate a 256-bit API key file (`0600`) on first startup when `-api-key-file` does not exist. |
 | `-allow-insecure-monitor` | bool | `false` | Allow binding monitoring endpoints to non-loopback addresses without TLS and API key authentication (not recommended). |
@@ -201,7 +202,7 @@ Start the PEP daemon on the client side (intercepting transparently redirected T
 The Client-PEP and Server-PEP daemons spin up a hardened embedded HTTPS server (bound to `127.0.0.1:8080` by default with TLS 1.2+ enabled via `-http-tls-auto=true`).
 
 ### On-Premise Low-Maintenance Security Design
-- **Zero-Touch Auto-Managed TLS**: When `-http-cert`/`-http-key` are omitted, an ECDSA P-256 self-signed certificate is generated automatically and renewed in the background before expiry with zero downtime. Pass `-http-tls-dir` to persist the cert/key (`0600`) across restarts so clients can pin the logged SHA-256 fingerprint. External certs from an internal CA are hot-reloaded on `SIGHUP` or file modification.
+- **Zero-Touch Auto-Managed TLS**: When `-http-cert`/`-http-key` are omitted, an RSA 3072-bit (configurable up to 8192-bit via `-http-tls-key-bits`, e.g., `4096`) self-signed certificate is generated automatically and renewed in the background before expiry with zero downtime. Pass `-http-tls-dir` to persist the cert/key (`0600`) across restarts so clients can pin the logged SHA-256 fingerprint. External certs from an internal CA are hot-reloaded on `SIGHUP` or file modification.
 - **Overlapping Multi-Key API Auth (Zero-Downtime Rollover)**: Provide API keys via `TCP_PEP_API_KEY` or `-api-key-file` (auto-initialized with `0600` permissions if missing). Multiple keys can be active simultaneously for painless rotation without forced expiry; optional `read:` / `admin:` prefixes separate read-only monitoring from `POST /link` control, and repeated failures are rate-limited (`429`).
 - **Fail-Closed Exposure Guard**: Binding `-http-addr` or `-redis-addr` to a non-loopback address requires both TLS and API key authentication unless `-allow-insecure-monitor` is explicitly passed.
 
@@ -235,15 +236,15 @@ kill -HUP <PID>
 ```
 
 ### 2. Option B: Private CA / `openssl` Certificate Generation & Hot Reload
-If you prefer issuing certificates from an on-premise private CA with SANs (ECDSA P-256):
+If you prefer issuing certificates from an on-premise private CA with SANs (RSA 3072-bit or higher):
 ```bash
-# 1. Create a private CA (one-time)
-openssl ecparam -name prime256v1 -genkey -noout -out ca.key
-openssl req -x509 -new -nodes -key ca.key -sha256 -days 3650 \
+# 1. Create a private CA (one-time, RSA 4096-bit)
+openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:4096 -out ca.key
+openssl req -x509 -new -nodes -key ca.key -sha384 -days 3650 \
   -subj "/CN=tcp-pep-onprem-ca" -out ca.crt
 
-# 2. Generate server key & CSR
-openssl ecparam -name prime256v1 -genkey -noout -out server.key
+# 2. Generate server key & CSR (RSA 3072-bit; use 4096 for stronger keys)
+openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:3072 -out server.key
 openssl req -new -key server.key -subj "/CN=pep.internal" -out server.csr
 
 # 3. Sign server certificate with SANs

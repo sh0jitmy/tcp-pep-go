@@ -27,7 +27,7 @@ TCP-PEP-GOは、高パケットロス、高遅延、および帯域制限のあ�
    - ペイロード結合、負の圧縮ゲイン自動バイパス付き適応圧縮、ステートフル差分転送、クライアント側ローカルキャッシュ、QoS 優先度＋TTL キュー管理、半二重送信スケジューリング、および `red`/`black` セキュリティ境界切替に対応します。
 7. **オンプレミス向け高セキュリティ監視 (HTTPS + APIキー & Redis AUTH/TLS)**:
    - HTTPS JSON 監視・制御 API（`/stats`, `/metrics/hf`, `/link`, `/healthz`）および Redis 互換 RESP サーバーを内蔵しています（デフォルトは `127.0.0.1` ループバック限定）。
-   - 手間ゼロの ECDSA P-256 自動生成・期限前自動更新 TLS、複数キー併存による無停止ローテーション（`read:` / `admin:` 権限分離）、非ループバック時のフェイルクローズ、および `SIGHUP` 無停止リロードを備えます。
+   - 手間ゼロの RSA（3072bit 以上）自動生成・期限前自動更新 TLS、複数キー併存による無停止ローテーション（`read:` / `admin:` 権限分離）、非ループバック時のフェイルクローズ、および `SIGHUP` 無停止リロードを備えます。
 8. **OpenTelemetry (OTLP/HTTP) ＆ ローテーション対応構造化ログ**:
    - W3C `traceparent` 伝搬付きトレースおよび PEP/HF/Auth/Runtime メトリクスを OTLP/HTTP でエクスポートします。
    - `log/slog` ベースの構造化ログ／監査ログを、サイズ・世代・日数ローテーション、gzip 圧縮、および `SIGHUP` 再オープン対応で出力します。
@@ -134,9 +134,10 @@ kill -HUP <TCP_PEP_DAEMONのプロセスID>
 | `-http-addr` | string | `127.0.0.1:8080` | 内蔵 HTTP/HTTPS 監視サーバーの待受アドレス（デフォルトはローカルホスト限定）。空文字列で無効化。 |
 | `-http-cert` | string | `""` | 外部 TLS 証明書ファイル (.crt) のパス。指定するとホットリロード対応で HTTPS を有効化します。 |
 | `-http-key` | string | `""` | 外部 TLS 秘密鍵ファイル (.key) のパス。`-http-cert` とともに指定する必要があります。 |
-| `-http-tls-auto` | bool | `true` | `-http-cert`/`-http-key` 未指定時に ECDSA P-256 自己署名証明書を自動生成・期限前自動更新して HTTPS 化します。 |
+| `-http-tls-auto` | bool | `true` | `-http-cert`/`-http-key` 未指定時に RSA（3072bit 以上）自己署名証明書を自動生成・期限前自動更新して HTTPS 化します。 |
 | `-http-tls-dir` | string | `""` | 自動生成した TLS 証明書/鍵を `0600` で永続化するディレクトリ（再起動後もフィンガープリントを維持）。 |
 | `-http-tls-hosts` | string | `""` | 自動生成証明書の SAN に追加するホスト名・IP（カンマ区切り）。 |
+| `-http-tls-key-bits` | int | `3072` | 自動生成 TLS 証明書の RSA 鍵長（ビット数。最小 `3072`、`3072` や `4096` 等を指定可能）。 |
 | `-api-key-file` | string | `""` | APIキーファイルパス（複数キー併存・無停止ローテーション・`read:`/`admin:` 権限分離対応）。環境変数 `TCP_PEP_API_KEY` / `TCP_PEP_API_KEYS` も利用可。 |
 | `-api-key-auto-init` | bool | `true` | `-api-key-file` が未存在の場合、初回起動時に256bit乱数APIキーファイルを `0600` で自動生成します。 |
 | `-allow-insecure-monitor` | bool | `false` | 非ループバックアドレスへ監視ポートを公開する際、TLS＋APIキー認証なしでの起動を許可します（非推奨）。 |
@@ -201,7 +202,7 @@ TCPトラフィックを透過的にインターセプトするホストで起�
 監視サーバー（デフォルト `127.0.0.1:8080`、TLS 1.2+ 自動有効）は、セッション統計（`/`・`/stats`）、HFメトリクス（`/metrics/hf`）、およびリンク制御（`/link`）を JSON で提供します。
 
 ### オンプレミス向けセキュリティ運用（証明書・APIキーの低負荷管理）
-- **証明書の手動更新不要（自動生成＆自動更新）**: `-http-cert` / `-http-key` を指定しない場合でも、デフォルト（`-http-tls-auto=true`）で ECDSA P-256 自己署名証明書を自動生成し、有効期限の30日前にバックグラウンドで無停止更新します。`-http-tls-dir` を指定すると再起動後も同じ証明書（SHA-256 フィンガープリント）が維持されます。内部 CA の証明書を使う場合も `SIGHUP` やファイル更新で無停止リロードされます。
+- **証明書の手動更新不要（自動生成＆自動更新）**: `-http-cert` / `-http-key` を指定しない場合でも、デフォルト（`-http-tls-auto=true`）で RSA 3072bit（`-http-tls-key-bits` で 4096bit 等へ拡張可）自己署名証明書を自動生成し、有効期限の30日前にバックグラウンドで無停止更新します。`-http-tls-dir` を指定すると再起動後も同じ証明書（SHA-256 フィンガープリント）が維持されます。内部 CA の証明書を使う場合も `SIGHUP` やファイル更新で無停止リロードされます。
 - **無停止ローテーション対応の API キー認証**: 環境変数（`TCP_PEP_API_KEY`）またはキーファイル（`-api-key-file`）で認証を有効化できます。キーファイルが存在しない場合は初回起動時に安全な 256bit キーを `0600` で自動生成します。複数キーを同時に有効化できるため、新しいキーを追記 → クライアント切替 → 旧キー削除（`SIGHUP` または自動検知）でダウンタイムや強制失効なしに運用できます。
 - **権限分離とブルートフォース防御**: キーファイルに `read:<key>` と書くと閲覧専用（`POST /link` は `403`）、`admin:<key>` またはプレフィックスなしでフル制御となります。認証失敗が続く送信元 IP は自動でレート制限（`429`）されます。
 - **フェイルクローズ**: `127.0.0.1` 以外へ監視ポートを公開する場合、TLS と API キー認証の両方が有効でない限り起動を拒否します（`-allow-insecure-monitor` で明示解除可能）。
@@ -239,15 +240,15 @@ kill -HUP <PID>
 ```
 
 ### 2. パターン B: 自前 CA / `openssl` による証明書作成と無停止更新
-オンプレミス環境で独自のプライベート CA や `openssl` により発行した証明書を使う場合の手順例です（SAN 付き ECDSA P-256 証明書）：
+オンプレミス環境で独自のプライベート CA や `openssl` により発行した証明書を使う場合の手順例です（SAN 付き RSA 3072bit 以上証明書）：
 ```bash
-# 1. プライベート CA の作成（初回のみ）
-openssl ecparam -name prime256v1 -genkey -noout -out ca.key
-openssl req -x509 -new -nodes -key ca.key -sha256 -days 3650 \
+# 1. プライベート CA の作成（初回のみ、RSA 4096bit）
+openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:4096 -out ca.key
+openssl req -x509 -new -nodes -key ca.key -sha384 -days 3650 \
   -subj "/CN=tcp-pep-onprem-ca" -out ca.crt
 
-# 2. サーバー秘密鍵・CSR の作成
-openssl ecparam -name prime256v1 -genkey -noout -out server.key
+# 2. サーバー秘密鍵・CSR の作成（RSA 3072bit。より強固にする場合は 4096 を指定）
+openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:3072 -out server.key
 openssl req -new -key server.key -subj "/CN=pep.internal" -out server.csr
 
 # 3. SAN（Subject Alternative Name）拡張を付けてサーバー証明書を署名
