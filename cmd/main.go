@@ -52,9 +52,10 @@ func run() error {
 	httpAddr := flag.String("http-addr", "127.0.0.1:8080", "Embedded HTTP/HTTPS monitoring server address (empty to disable; default loopback-only)")
 	httpCert := flag.String("http-cert", "", "Path to external TLS certificate file (.crt) for HTTPS monitoring (hot-reloadable)")
 	httpKey := flag.String("http-key", "", "Path to external TLS private key file (.key) for HTTPS monitoring (hot-reloadable)")
-	httpTLSAuto := flag.Bool("http-tls-auto", true, "Auto-generate and auto-renew ECDSA self-signed TLS cert for on-premise HTTPS when -http-cert/-http-key are unset")
+	httpTLSAuto := flag.Bool("http-tls-auto", true, "Auto-generate and auto-renew RSA (>= 3072-bit) self-signed TLS cert for on-premise HTTPS when -http-cert/-http-key are unset")
 	httpTLSDir := flag.String("http-tls-dir", "", "Directory to persist auto-generated TLS cert/key (0600) across restarts")
 	httpTLSHosts := flag.String("http-tls-hosts", "", "Comma-separated extra DNS names or IP addresses for auto-generated TLS cert SANs")
+	httpTLSKeyBits := flag.Int("http-tls-key-bits", 3072, "RSA key size in bits for auto-generated TLS certificates (minimum 3072, e.g. 3072 or 4096)")
 	authFilePath := flag.String("api-key-file", "", "Path to multi-key API key file (supports overlapping keys, read:/admin: scopes, hot-reload on SIGHUP/mtime)")
 	authFileAutoInit := flag.Bool("api-key-auto-init", true, "Auto-generate an initial 256-bit API key file (0600) when -api-key-file does not exist")
 	allowInsecureMonitor := flag.Bool("allow-insecure-monitor", false, "Allow non-loopback monitor endpoints without TLS and API key authentication (not recommended)")
@@ -202,6 +203,7 @@ func run() error {
 			AutoSelfSigned: *httpTLSAuto,
 			AutoDir:        *httpTLSDir,
 			ExtraHosts:     extraHosts,
+			KeyBits:        *httpTLSKeyBits,
 		})
 		if err != nil {
 			return fmt.Errorf("monitor TLS initialization failed: %w", err)

@@ -16,6 +16,7 @@ package proxy
 
 import (
 	"context"
+	"crypto/rsa"
 	"crypto/tls"
 	"net/http"
 	"os"
@@ -64,7 +65,15 @@ func TestIsLoopbackListenAddr(t *testing.T) {
 func TestTLSManagerAutoPersistAndRenew(t *testing.T) {
 	dir := t.TempDir()
 
-	// 1. First boot generates and persists ECDSA cert with 0600 permissions
+	// 0. Reject RSA key sizes below 3072 bits
+	if _, err := NewTLSManager(TLSConfig{
+		AutoSelfSigned: true,
+		KeyBits:        2048,
+	}); err == nil {
+		t.Fatalf("expected NewTLSManager to reject RSA key size < 3072 bits")
+	}
+
+	// 1. First boot generates and persists RSA 3072-bit cert with 0600 permissions
 	mgr1, err := NewTLSManager(TLSConfig{
 		AutoSelfSigned: true,
 		AutoDir:        dir,
@@ -76,6 +85,17 @@ func TestTLSManagerAutoPersistAndRenew(t *testing.T) {
 		t.Fatalf("NewTLSManager(1) failed: %v", err)
 	}
 	fp1 := mgr1.FingerprintSHA256()
+	cert1, err := mgr1.GetCertificate(nil)
+	if err != nil {
+		t.Fatalf("GetCertificate(1) failed: %v", err)
+	}
+	rsaPub1, ok := cert1.Leaf.PublicKey.(*rsa.PublicKey)
+	if !ok {
+		t.Fatalf("expected *rsa.PublicKey, got %T", cert1.Leaf.PublicKey)
+	}
+	if rsaPub1.N.BitLen() != 3072 {
+		t.Fatalf("expected default RSA key length 3072 bits, got %d", rsaPub1.N.BitLen())
+	}
 	mgr1.Close()
 
 	if fp1 == "" {
@@ -116,10 +136,36 @@ func TestTLSManagerAutoPersistAndRenew(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewTLSManager(3) failed: %v", err)
 	}
-	defer mgr3.Close()
+	fp3 := mgr3.FingerprintSHA256()
+	mgr3.Close()
 
-	if mgr3.FingerprintSHA256() == fp1 {
+	if fp3 == fp1 {
 		t.Errorf("expected expiring cert to be automatically renewed with a new fingerprint")
+	}
+
+	// 4. Raising KeyBits (e.g. 4096) automatically regenerates a persisted 3072-bit cert
+	mgr4, err := NewTLSManager(TLSConfig{
+		AutoSelfSigned: true,
+		AutoDir:        dir,
+		KeyBits:        4096,
+		Validity:       48 * time.Hour,
+		RenewBefore:    1 * time.Hour,
+	})
+	if err != nil {
+		t.Fatalf("NewTLSManager(4) with 4096-bit RSA failed: %v", err)
+	}
+	defer mgr4.Close()
+
+	cert4, err := mgr4.GetCertificate(nil)
+	if err != nil {
+		t.Fatalf("GetCertificate(4) failed: %v", err)
+	}
+	rsaPub4, ok := cert4.Leaf.PublicKey.(*rsa.PublicKey)
+	if !ok || rsaPub4.N.BitLen() != 4096 {
+		t.Fatalf("expected upgraded RSA 4096-bit cert, got %T (%v)", cert4.Leaf.PublicKey, rsaPub4)
+	}
+	if mgr4.FingerprintSHA256() == fp3 {
+		t.Errorf("expected persisted 3072-bit cert to be upgraded when KeyBits=4096")
 	}
 }
 

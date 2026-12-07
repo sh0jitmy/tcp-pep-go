@@ -15,9 +15,8 @@
 package proxy
 
 import (
-	"crypto/ecdsa"
-	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/rsa"
 	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
@@ -40,6 +39,9 @@ const (
 	defaultAutoCertValidity    = 365 * 24 * time.Hour
 	defaultAutoCertRenewBefore = 30 * 24 * time.Hour
 	defaultReloadCheckInterval = 1 * time.Hour
+	defaultAutoCertKeyBits     = 3072
+	minAutoCertKeyBits         = 3072
+	maxAutoCertKeyBits         = 8192
 )
 
 // TLSConfig configures zero-maintenance on-premise TLS certificate management.
@@ -49,7 +51,7 @@ type TLSConfig struct {
 	CertFile string
 	KeyFile  string
 
-	// AutoSelfSigned enables automatic ECDSA P-256 self-signed certificate generation
+	// AutoSelfSigned enables automatic RSA (3072-bit or higher) self-signed certificate generation
 	// and background renewal before expiry when CertFile/KeyFile are not provided.
 	AutoSelfSigned bool
 	// AutoDir is an optional directory to persist auto-generated cert/key (0600 permissions)
@@ -57,6 +59,8 @@ type TLSConfig struct {
 	AutoDir string
 	// ExtraHosts adds extra DNS names or IP addresses to the auto-generated certificate SANs.
 	ExtraHosts []string
+	// KeyBits sets the RSA key size in bits for auto-generated certificates (default: 3072, min: 3072, max: 8192).
+	KeyBits int
 	// Validity controls auto-generated certificate lifetime (default: 365 days).
 	Validity time.Duration
 	// RenewBefore controls how early before expiry auto-generated certs renew (default: 30 days).
@@ -81,6 +85,12 @@ type TLSManager struct {
 
 // NewTLSManager initializes a TLSManager from cfg and loads or generates the initial certificate.
 func NewTLSManager(cfg TLSConfig) (*TLSManager, error) {
+	if cfg.KeyBits == 0 {
+		cfg.KeyBits = defaultAutoCertKeyBits
+	}
+	if cfg.KeyBits < minAutoCertKeyBits || cfg.KeyBits > maxAutoCertKeyBits {
+		return nil, fmt.Errorf("RSA key size must be between %d and %d bits (got %d)", minAutoCertKeyBits, maxAutoCertKeyBits, cfg.KeyBits)
+	}
 	if cfg.Validity <= 0 {
 		cfg.Validity = defaultAutoCertValidity
 	}
@@ -123,12 +133,12 @@ func (m *TLSManager) TLSServerConfig() *tls.Config {
 	return &tls.Config{
 		MinVersion: tls.VersionTLS12,
 		CipherSuites: []uint16{
-			tls.TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
 			tls.TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
-			tls.TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256,
 			tls.TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256,
-			tls.TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
 			tls.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
+			tls.TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
+			tls.TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256,
+			tls.TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
 		},
 		GetCertificate: m.GetCertificate,
 	}
@@ -264,18 +274,25 @@ func (m *TLSManager) loadOrGenerateAutoCert() error {
 	if certPath != "" && keyPath != "" {
 		if pair, err := tls.LoadX509KeyPair(certPath, keyPath); err == nil {
 			if leaf, fp, parseErr := parseLeafAndFingerprint(&pair); parseErr == nil {
-				if time.Until(leaf.NotAfter) > m.cfg.RenewBefore {
+				rsaPub, isRSA := leaf.PublicKey.(*rsa.PublicKey)
+				keyCompliant := isRSA && rsaPub.N.BitLen() >= m.cfg.KeyBits
+				if keyCompliant && time.Until(leaf.NotAfter) > m.cfg.RenewBefore {
 					m.mu.Lock()
 					m.cert = &pair
 					m.leaf = leaf
 					m.fingerprint = fp
 					m.mu.Unlock()
-					log.Printf("[TLSManager] Loaded persisted self-managed TLS cert from %s (SHA256=%s, expires=%s)",
-						certPath, fp, leaf.NotAfter.Format(time.RFC3339))
+					log.Printf("[TLSManager] Loaded persisted self-managed RSA-%d TLS cert from %s (SHA256=%s, expires=%s)",
+						rsaPub.N.BitLen(), certPath, fp, leaf.NotAfter.Format(time.RFC3339))
 					return nil
 				}
-				log.Printf("[TLSManager] Persisted TLS cert expires soon (%s); regenerating automatically",
-					leaf.NotAfter.Format(time.RFC3339))
+				if !keyCompliant {
+					log.Printf("[TLSManager] Persisted TLS cert does not meet RSA >= %d-bit policy; regenerating automatically",
+						m.cfg.KeyBits)
+				} else {
+					log.Printf("[TLSManager] Persisted TLS cert expires soon (%s); regenerating automatically",
+						leaf.NotAfter.Format(time.RFC3339))
+				}
 			}
 		}
 	}
@@ -295,9 +312,9 @@ func (m *TLSManager) ensureAutoCertFresh() error {
 }
 
 func (m *TLSManager) generateAndInstallAutoCert() error {
-	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	priv, err := rsa.GenerateKey(rand.Reader, m.cfg.KeyBits)
 	if err != nil {
-		return fmt.Errorf("generate ECDSA key: %w", err)
+		return fmt.Errorf("generate RSA-%d key: %w", m.cfg.KeyBits, err)
 	}
 
 	serialLimit := new(big.Int).Lsh(big.NewInt(1), 128)
@@ -329,13 +346,13 @@ func (m *TLSManager) generateAndInstallAutoCert() error {
 		return fmt.Errorf("create self-signed certificate: %w", err)
 	}
 
-	keyBytes, err := x509.MarshalECPrivateKey(priv)
+	keyBytes, err := x509.MarshalPKCS8PrivateKey(priv)
 	if err != nil {
-		return fmt.Errorf("marshal EC private key: %w", err)
+		return fmt.Errorf("marshal RSA private key: %w", err)
 	}
 
 	certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: derBytes})
-	keyPEM := pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyBytes})
+	keyPEM := pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: keyBytes})
 
 	pair, err := tls.X509KeyPair(certPEM, keyPEM)
 	if err != nil {
@@ -365,8 +382,8 @@ func (m *TLSManager) generateAndInstallAutoCert() error {
 	m.fingerprint = fp
 	m.mu.Unlock()
 
-	log.Printf("[TLSManager] Generated self-managed ECDSA TLS cert (SHA256=%s, expires=%s)",
-		fp, leaf.NotAfter.Format(time.RFC3339))
+	log.Printf("[TLSManager] Generated self-managed RSA-%d TLS cert (SHA256=%s, expires=%s)",
+		m.cfg.KeyBits, fp, leaf.NotAfter.Format(time.RFC3339))
 	return nil
 }
 

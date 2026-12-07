@@ -18,6 +18,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/rsa"
 	"crypto/sha256"
 	"crypto/tls"
 	"encoding/hex"
@@ -281,6 +282,9 @@ func TestE2E_MonitorSecurity_HTTPSAndRedis(t *testing.T) {
 	}
 	if resp.TLS == nil || len(resp.TLS.PeerCertificates) == 0 {
 		t.Fatalf("expected TLS peer certificate")
+	}
+	if rsaPub, ok := resp.TLS.PeerCertificates[0].PublicKey.(*rsa.PublicKey); !ok || rsaPub.N.BitLen() < 3072 {
+		t.Fatalf("expected RSA >= 3072-bit peer certificate, got %T", resp.TLS.PeerCertificates[0].PublicKey)
 	}
 	if gotFP := certSHA256Fingerprint(resp.TLS.PeerCertificates[0].Raw); gotFP != fpA {
 		t.Fatalf("expected Cert A fingerprint %s, got %s", fpA, gotFP)
