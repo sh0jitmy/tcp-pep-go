@@ -22,8 +22,9 @@ import (
 	"encoding/binary"
 	"fmt"
 	"net"
-	"syscall"
 	"unsafe"
+
+	"golang.org/x/sys/unix"
 )
 
 const (
@@ -48,45 +49,25 @@ func GetOriginalDST(conn *net.TCPConn) (string, error) {
 	var errGetSockOpt error
 
 	err = rawConn.Control(func(fd uintptr) {
-		// Try IPv4 first
-		val := syscall.RawSockaddrInet4{}
-		sz := uint32(unsafe.Sizeof(val))
-		_, _, errno := syscall.Syscall6(
-			syscall.SYS_GETSOCKOPT,
-			fd,
-			syscall.SOL_IP,
-			SO_ORIGINAL_DST,
-			uintptr(unsafe.Pointer(&val)),
-			uintptr(unsafe.Pointer(&sz)),
-			0,
-		)
-		if errno == 0 {
-			ip := net.IP(val.Addr[:])
-			port := int(binary.BigEndian.Uint16((*[2]byte)(unsafe.Pointer(&val.Port))[:]))
+		// Try IPv4 first (uses unix.GetsockoptIPv6Mreq which works across all Linux archs including 386)
+		// Struct sockaddr_in (16 bytes) fits in IPv6Mreq.Multiaddr[0:16]:
+		// bytes [0:2]=family, [2:4]=port (network byte order), [4:8]=IPv4 address.
+		if mreq, gErr := unix.GetsockoptIPv6Mreq(int(fd), unix.SOL_IP, SO_ORIGINAL_DST); gErr == nil {
+			ip := net.IP(mreq.Multiaddr[4:8])
+			port := int(binary.BigEndian.Uint16(mreq.Multiaddr[2:4]))
 			originalAddr = fmt.Sprintf("%s:%d", ip.String(), port)
 			return
 		}
 
 		// Try IPv6
-		val6 := syscall.RawSockaddrInet6{}
-		sz6 := uint32(unsafe.Sizeof(val6))
-		_, _, errno = syscall.Syscall6(
-			syscall.SYS_GETSOCKOPT,
-			fd,
-			syscall.SOL_IPV6,
-			IP6T_SO_ORIGINAL_DST,
-			uintptr(unsafe.Pointer(&val6)),
-			uintptr(unsafe.Pointer(&sz6)),
-			0,
-		)
-		if errno == 0 {
-			ip := net.IP(val6.Addr[:])
-			port := int(binary.BigEndian.Uint16((*[2]byte)(unsafe.Pointer(&val6.Port))[:]))
+		if mtuInfo, gErr := unix.GetsockoptIPv6MTUInfo(int(fd), unix.SOL_IPV6, IP6T_SO_ORIGINAL_DST); gErr == nil {
+			ip := net.IP(mtuInfo.Addr.Addr[:])
+			port := int(binary.BigEndian.Uint16((*[2]byte)(unsafe.Pointer(&mtuInfo.Addr.Port))[:]))
 			originalAddr = net.JoinHostPort(ip.String(), fmt.Sprint(port))
 			return
+		} else {
+			errGetSockOpt = gErr
 		}
-
-		errGetSockOpt = errno
 	})
 
 	if err != nil {
