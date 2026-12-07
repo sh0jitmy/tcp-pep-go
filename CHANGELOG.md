@@ -1,5 +1,10 @@
 # Changelog
 
+## [v0.0.4](https://github.com/sh0jitmy/tcp-pep-go/compare/v0.0.3...v0.0.4) - 2026-12-07
+
+- feat: add embedded HTMX real-time PEP monitoring dashboard by @sh0jitmy in https://github.com/sh0jitmy/tcp-pep-go/pull/33
+- fix(ci): wire GoReleaser v2 release workflow with tagpr and fix cross-builds by @sh0jitmy in https://github.com/sh0jitmy/tcp-pep-go/pull/35
+
 ## [v0.0.3](https://github.com/sh0jitmy/tcp-pep-go/compare/v0.0.2...v0.0.3) - 2026-12-07
 
 - feat: implement High-Frequency IP (HF-IP) PEP optimization engine  by @sh0jitmy in https://github.com/sh0jitmy/tcp-pep-go/pull/24
