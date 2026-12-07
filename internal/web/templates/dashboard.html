@@ -1,0 +1,129 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{{.Title}}</title>
+  <link rel="stylesheet" href="{{.BasePath}}/static/css/dashboard.css">
+  {{if not .StaticMode}}
+  <script src="{{.BasePath}}/static/js/htmx.min.js" defer></script>
+  {{end}}
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-dot"></span>
+      <div>
+        <h1>TCP-PEP-GO Live Monitor</h1>
+        <div class="brand-sub">Adaptive RS-FEC &middot; HARQ &middot; Real-Time 1s Telemetry</div>
+      </div>
+    </div>
+    <div class="topbar-meta">
+      {{if .Snapshot.TLSEnabled}}<span class="badge badge-ok">TLS</span>{{else}}<span class="badge badge-muted">HTTP</span>{{end}}
+      {{if .Snapshot.AuthEnabled}}<span class="badge badge-info">AUTH</span>{{end}}
+      {{if .Snapshot.OTelEnabled}}<span class="badge badge-info">OTEL</span>{{end}}
+      {{if not .StaticMode}}
+      <span id="live-indicator" class="badge badge-ok">LIVE 1s</span>
+      {{else}}
+      <span class="badge badge-muted">STATIC SNAPSHOT</span>
+      {{end}}
+      {{if and .AuthEnabled (not .StaticMode)}}
+      <form method="post" action="{{.BasePath}}/logout" style="margin:0;">
+        <button type="submit" class="btn btn-ghost">Logout</button>
+      </form>
+      {{end}}
+    </div>
+  </header>
+
+  <main class="container">
+    <section class="section" aria-label="Traffic and Retransmission Overview">
+      <div class="section-header">
+        <h2 class="section-title">1-Second Traffic &amp; Retransmission Telemetry</h2>
+        {{if not .StaticMode}}
+        <span class="htmx-indicator" id="ov-spin">syncing...</span>
+        {{end}}
+      </div>
+      <div id="overview-panel"
+        {{if not .StaticMode}}
+        hx-get="{{.BasePath}}/partials/overview"
+        hx-trigger="every 1s"
+        hx-swap="innerHTML"
+        hx-indicator="#ov-spin"
+        {{end}}>
+        {{template "overview.html" .Overview}}
+      </div>
+    </section>
+
+    <section class="section" aria-label="Server-Client PEP Connections">
+      <div class="section-header">
+        <h2 class="section-title">Server &harr; Client PEP Tunnel Connections</h2>
+        {{if not .StaticMode}}
+        <span class="htmx-indicator" id="peers-spin">syncing...</span>
+        {{end}}
+      </div>
+      <div id="peers-panel"
+        {{if not .StaticMode}}
+        hx-get="{{.BasePath}}/partials/peers"
+        hx-trigger="every 2s"
+        hx-swap="innerHTML"
+        hx-indicator="#peers-spin"
+        {{end}}>
+        {{template "peers.html" .Peers}}
+      </div>
+    </section>
+
+    <section class="section" aria-label="Active PEP Sessions">
+      <div class="section-header">
+        <h2 class="section-title">Active Sessions</h2>
+        <div class="filter-bar">
+          {{if not .StaticMode}}
+          <input
+            id="session-filter"
+            name="q"
+            type="search"
+            class="input"
+            placeholder="Filter by Stream ID, IP, Peer, Mode..."
+            value="{{.Sessions.Query}}"
+            hx-get="{{.BasePath}}/partials/sessions"
+            hx-trigger="keyup changed delay:250ms, search"
+            hx-target="#sessions-panel"
+            hx-swap="innerHTML"
+            hx-indicator="#sess-spin">
+          <span class="htmx-indicator" id="sess-spin">syncing...</span>
+          {{end}}
+        </div>
+      </div>
+      <div id="sessions-panel"
+        {{if not .StaticMode}}
+        hx-get="{{.BasePath}}/partials/sessions"
+        hx-trigger="every 2s"
+        hx-include="#session-filter"
+        hx-swap="innerHTML"
+        hx-indicator="#sess-spin"
+        {{end}}>
+        {{template "sessions.html" .Sessions}}
+      </div>
+    </section>
+
+    {{if .HF.Enabled}}
+    <section class="section" aria-label="HF-IP PEP Engine and Link Control">
+      <div class="section-header">
+        <h2 class="section-title">HF-IP PEP Optimization &amp; Radio Link Status</h2>
+        {{if not .StaticMode}}
+        <span class="htmx-indicator" id="hf-spin">syncing...</span>
+        {{end}}
+      </div>
+      <div id="hf-panel"
+        {{if not .StaticMode}}
+        hx-get="{{.BasePath}}/partials/hf"
+        hx-trigger="every 2s"
+        hx-swap="innerHTML"
+        hx-indicator="#hf-spin"
+        {{end}}>
+        {{template "hf_panel.html" .HF}}
+      </div>
+    </section>
+    {{end}}
+  </main>
+</body>
+</html>

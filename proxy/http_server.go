@@ -17,6 +17,7 @@ package proxy
 import (
 	"crypto/tls"
 	"encoding/json"
+	"errors"
 	"log"
 	"log/slog"
 	"net"
@@ -26,6 +27,7 @@ import (
 	"time"
 
 	"tcp-pep-go/hf"
+	"tcp-pep-go/internal/web"
 	"tcp-pep-go/obs"
 
 	"go.opentelemetry.io/otel/attribute"
@@ -45,7 +47,8 @@ type HFEngineProvider interface {
 	GetHFEngine() *hf.Engine
 }
 
-// HTTPServer implements the built-in HTTP/HTTPS server to expose live PEP statistics as JSON.
+// HTTPServer implements the built-in HTTP/HTTPS server to expose live PEP statistics as JSON
+// and an embedded HTMX web monitoring dashboard at /ui.
 type HTTPServer struct {
 	addr         string
 	peps         []PEPInstance
@@ -57,6 +60,8 @@ type HTTPServer struct {
 	telemetry    *obs.Telemetry
 	pprofEnabled bool
 	startedAt    time.Time
+	tracker      *MonitorTracker
+	uiHandler    *web.Handler
 	server       *http.Server
 	ln           net.Listener
 }
@@ -140,6 +145,31 @@ func (s *HTTPServer) Start() error {
 
 	useTLS := s.tlsMgr != nil
 
+	s.tracker = NewMonitorTracker(
+		s.peps,
+		s.startedAt,
+		func() bool { return useTLS },
+		func() bool { return s.auth != nil && s.auth.Enabled() },
+		func() bool { return s.telemetry != nil && s.telemetry.OTLPEnabled() },
+		s.firstHFEngine,
+	)
+	s.tracker.Start()
+
+	uiHandler, uiErr := web.NewHandler(
+		&httpMonitorProvider{server: s},
+		&httpAuthBridge{auth: s.auth},
+		useTLS,
+	)
+	if uiErr != nil {
+		s.tracker.Stop()
+		_ = ln.Close()
+		if s.ownsTLSMgr && s.tlsMgr != nil {
+			s.tlsMgr.Close()
+		}
+		return uiErr
+	}
+	s.uiHandler = uiHandler
+
 	if s.telemetry != nil {
 		if s.auth != nil {
 			s.auth.SetTelemetry(s.telemetry)
@@ -152,9 +182,29 @@ func (s *HTTPServer) Start() error {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/", s.withObservability("/", RoleRead, useTLS, s.handleStats))
 	mux.HandleFunc("/stats", s.withObservability("/stats", RoleRead, useTLS, s.handleStats))
+	mux.HandleFunc("/api/monitor", s.withObservability("/api/monitor", RoleRead, useTLS, s.handleMonitorSnapshot))
 	mux.HandleFunc("/metrics/hf", s.withObservability("/metrics/hf", RoleRead, useTLS, s.handleHFMetrics))
 	mux.HandleFunc("/link", s.withLinkObservability(useTLS, s.handleLinkControl))
 	mux.HandleFunc("/healthz", s.withObservability("/healthz", RoleRead, useTLS, s.handleHealthz))
+
+	// Embedded HTMX Web Dashboard routes (/ui)
+	mux.HandleFunc("/ui", s.wrapTelemetryAndLog("/ui", s.uiHandler.HandleDashboard))
+	mux.HandleFunc("/ui/", s.wrapTelemetryAndLog("/ui", func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/ui/" {
+			http.NotFound(w, r)
+			return
+		}
+		s.uiHandler.HandleDashboard(w, r)
+	}))
+	mux.HandleFunc("/ui/login", s.wrapTelemetryAndLog("/ui/login", s.uiHandler.HandleLogin))
+	mux.HandleFunc("/ui/logout", s.wrapTelemetryAndLog("/ui/logout", s.uiHandler.HandleLogout))
+	mux.HandleFunc("/ui/static/", s.wrapTelemetryAndLog("/ui/static", s.uiHandler.ServeStatic))
+	mux.HandleFunc("/ui/partials/overview", s.wrapTelemetryAndLog("/ui/partials/overview", s.uiHandler.HandleOverviewPartial))
+	mux.HandleFunc("/ui/partials/peers", s.wrapTelemetryAndLog("/ui/partials/peers", s.uiHandler.HandlePeersPartial))
+	mux.HandleFunc("/ui/partials/sessions", s.wrapTelemetryAndLog("/ui/partials/sessions", s.uiHandler.HandleSessionsPartial))
+	mux.HandleFunc("/ui/partials/hf", s.wrapTelemetryAndLog("/ui/partials/hf", s.uiHandler.HandleHFPartial))
+	mux.HandleFunc("/ui/actions/link", s.wrapTelemetryAndLog("/ui/actions/link", s.uiHandler.HandleLinkAction))
+
 	if s.pprofEnabled {
 		mux.HandleFunc("/debug/pprof/", s.withObservability("/debug/pprof", RoleAdmin, useTLS, pprof.Index))
 		mux.HandleFunc("/debug/pprof/cmdline", s.withObservability("/debug/pprof", RoleAdmin, useTLS, pprof.Cmdline))
@@ -198,6 +248,9 @@ func (s *HTTPServer) Start() error {
 
 // Stop shuts down the embedded HTTP server, closes its TCP listener socket, and stops owned TLS watchers.
 func (s *HTTPServer) Stop() {
+	if s.tracker != nil {
+		s.tracker.Stop()
+	}
 	if s.server != nil {
 		_ = s.server.Close()
 	}
@@ -207,6 +260,14 @@ func (s *HTTPServer) Stop() {
 	if s.ownsTLSMgr && s.tlsMgr != nil {
 		s.tlsMgr.Close()
 	}
+}
+
+// SampleMonitorNow triggers an immediate monitor telemetry sample (useful in tests).
+func (s *HTTPServer) SampleMonitorNow() web.DashboardSnapshot {
+	if s.tracker == nil {
+		return web.DashboardSnapshot{}
+	}
+	return s.tracker.SampleNow()
 }
 
 type statusRecorder struct {
@@ -462,4 +523,95 @@ func (s *HTTPServer) handleLinkControl(w http.ResponseWriter, r *http.Request) {
 	default:
 		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
 	}
+}
+
+func (s *HTTPServer) handleMonitorSnapshot(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	if err := json.NewEncoder(w).Encode(s.tracker.Snapshot()); err != nil {
+		log.Printf("[HTTPServer] Failed to encode monitor snapshot JSON: %v", err)
+	}
+}
+
+type httpMonitorProvider struct {
+	server *HTTPServer
+}
+
+func (p *httpMonitorProvider) Snapshot() web.DashboardSnapshot {
+	return p.server.tracker.Snapshot()
+}
+
+func (p *httpMonitorProvider) UpdateLink(req web.LinkUpdateRequest) (*hf.LinkState, error) {
+	eng := p.server.firstHFEngine()
+	if eng == nil {
+		return nil, errors.New("HF engine not enabled")
+	}
+	if req.EffectiveBps != nil {
+		eng.Link.UpdateRate(*req.EffectiveBps, req.Modulation, req.SNR)
+	}
+	if req.ARQState != nil {
+		eng.Link.SetARQState(*req.ARQState, 0, -1)
+	}
+	if req.DuplexState != nil {
+		eng.Link.SetDuplexState(*req.DuplexState, 0, 0)
+	}
+	if req.ALEState != nil {
+		eng.Link.SetALEState(*req.ALEState, req.ALEChannel)
+	}
+	snap := eng.Link.Snapshot()
+	return &snap, nil
+}
+
+type httpAuthBridge struct {
+	auth *APIKeyAuthenticator
+}
+
+func (b *httpAuthBridge) Enabled() bool {
+	return b.auth != nil && b.auth.Enabled()
+}
+
+func (b *httpAuthBridge) CheckRateLimit(remoteAddr string) bool {
+	if b.auth == nil {
+		return false
+	}
+	return b.auth.CheckRateLimit(remoteAddr)
+}
+
+func (b *httpAuthBridge) RecordFailure(remoteAddr string) {
+	if b.auth != nil {
+		b.auth.RecordFailure(remoteAddr)
+	}
+}
+
+func (b *httpAuthBridge) AuthenticateKey(candidate string) (bool, bool) {
+	if b.auth == nil || !b.auth.Enabled() {
+		return true, true
+	}
+	role, ok := b.auth.Authenticate(candidate)
+	if !ok {
+		return false, false
+	}
+	return role >= RoleAdmin, true
+}
+
+func (b *httpAuthBridge) AuthenticateRequestHeader(r *http.Request) (bool, bool) {
+	if b.auth == nil || !b.auth.Enabled() {
+		return true, true
+	}
+	if b.auth.CheckRateLimit(r.RemoteAddr) {
+		return false, false
+	}
+	key := ExtractHTTPAPIKey(r)
+	if key == "" {
+		return false, false
+	}
+	role, ok := b.auth.Authenticate(key)
+	if !ok {
+		b.auth.RecordFailure(r.RemoteAddr)
+		return false, false
+	}
+	return role >= RoleAdmin, true
 }

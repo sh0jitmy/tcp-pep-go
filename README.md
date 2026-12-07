@@ -319,6 +319,14 @@ curl http://127.0.0.1:18080/stats
   -pprof-enable
 ```
 
+### 6. Built-in HTMX Real-Time Web Dashboard (`/ui`)
+Open `https://<monitor-addr>/ui` (or `http://127.0.0.1:8080/ui` on loopback) in any browser to inspect live PEP telemetry with zero external CDN or Node.js dependencies (HTMX and CSS are compiled directly into the single Go binary via `//go:embed` for air-gapped environments):
+- **1-Second Traffic & Retransmission Telemetry**: Live TX/RX bytes/sec, bps, packets/sec, HARQ retransmissions/sec, retransmission ratio, adaptive FEC `cur_m / max_m`, daemon runtime stats, and pure server-rendered 60-second SVG sparkline charts (auto-refreshing every 1s via HTMX).
+- **Server ↔ Client PEP Tunnel Connections**: Aggregates all active UDP tunnel peers alongside configured standby routes from `routes.yaml` with per-peer throughput, retransmission rates, and health badges (`CONNECTED` / `DEGRADED` / `LOSSY` / `STANDBY`).
+- **Active Sessions**: Live-filterable table (`?q=`) of all held streams showing target TCP endpoint, peer PEP UDP address, 1-second & cumulative throughput, FEC `(K, cur_m / M)`, HARQ retransmissions, LQR losses, and idle age.
+- **HF-IP PEP Panel & Admin Link Control**: Displays HF bandwidth savings, coalescing/compression/delta/cache/QoS counters, live radio link/ARQ/ALE state, and an `admin`-scoped HTMX control form (`POST /ui/actions/link`).
+- **API Key Session Login**: When API key authentication is enabled, `/ui` redirects unauthenticated browsers to `/ui/login` and issues an ephemeral `HttpOnly; SameSite=Strict; Secure` session cookie backed by `read:` / `admin:` RBAC. Full aggregated telemetry is also available as JSON at `GET /api/monitor`.
+
 ---
 
 ## Real-time Monitoring via Built-in Redis Interface

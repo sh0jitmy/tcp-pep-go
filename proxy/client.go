@@ -528,3 +528,47 @@ func (c *ClientPEP) GetSessions() map[uint16]*Session {
 	}
 	return res
 }
+
+// GetNodeInfo returns configuration and runtime metadata for this Client-PEP node.
+func (c *ClientPEP) GetNodeInfo() NodeInfo {
+	c.mu.RLock()
+	router := c.router
+	hfEnabled := c.hfEngine != nil
+	tcpLn := c.tcpListener
+	udpConn := c.udpConn
+	c.mu.RUnlock()
+
+	listenAddr := c.listenAddr
+	if tcpLn != nil && tcpLn.Addr() != nil {
+		listenAddr = tcpLn.Addr().String()
+	}
+	var udpAddr string
+	if udpConn != nil && udpConn.LocalAddr() != nil {
+		udpAddr = udpConn.LocalAddr().String()
+	}
+
+	var routes []RouteSummary
+	if router != nil {
+		for _, r := range router.ListRoutes() {
+			routes = append(routes, RouteSummary{
+				OriginalDst: r.OriginalDst,
+				ServerPEP:   r.ServerPEP,
+				Priority:    r.Priority,
+				Boundary:    r.SecurityBoundary,
+			})
+		}
+	}
+
+	return NodeInfo{
+		Mode:             "client",
+		ListenAddr:       listenAddr,
+		UDPAddr:          udpAddr,
+		MTU:              c.mtu,
+		BandwidthBps:     c.bandwidth,
+		FECK:             c.fecK,
+		FECM:             c.fecM,
+		IdleTimeoutSec:   int(c.idleTimeout.Seconds()),
+		HFEnabled:        hfEnabled,
+		ConfiguredRoutes: routes,
+	}
+}

@@ -380,3 +380,30 @@ func (s *ServerPEP) GetSessions() map[uint16]*Session {
 	}
 	return res
 }
+
+// GetNodeInfo returns configuration and runtime metadata for this Server-PEP node.
+func (s *ServerPEP) GetNodeInfo() NodeInfo {
+	s.mu.RLock()
+	hfEnabled := s.hfEngine != nil
+	udpConn := s.udpConn
+	s.mu.RUnlock()
+
+	listenAddr := s.listenAddr
+	var udpAddr string
+	if udpConn != nil && udpConn.LocalAddr() != nil {
+		udpAddr = udpConn.LocalAddr().String()
+		listenAddr = udpAddr
+	}
+
+	return NodeInfo{
+		Mode:           "server",
+		ListenAddr:     listenAddr,
+		UDPAddr:        udpAddr,
+		MTU:            s.mtu,
+		BandwidthBps:   s.bandwidth,
+		FECK:           s.fecK,
+		FECM:           s.fecM,
+		IdleTimeoutSec: int(s.idleTimeout.Seconds()),
+		HFEnabled:      hfEnabled,
+	}
+}

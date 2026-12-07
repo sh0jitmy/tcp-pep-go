@@ -275,7 +275,9 @@ func (s *Session) Close() {
 			s.hfCoalescer.Close()
 		}
 		s.Shaper.Stop()
-		_ = s.Conn.Close()
+		if s.Conn != nil {
+			_ = s.Conn.Close()
+		}
 
 		s.muSend.Lock()
 		if s.blockTimer != nil {
@@ -1284,7 +1286,12 @@ func (s *Session) IsClosed() bool {
 type SessionStats struct {
 	StreamID          uint16 `json:"stream_id"`
 	Mode              string `json:"mode"`
+	State             string `json:"state,omitempty"`
 	TargetAddr        string `json:"target_addr"`
+	LocalAddr         string `json:"local_addr,omitempty"`
+	PeerPEPAddr       string `json:"peer_pep_addr,omitempty"`
+	BandwidthBps      int    `json:"bandwidth_bps,omitempty"`
+	LinkMTU           int    `json:"link_mtu,omitempty"`
 	CurM              int    `json:"cur_m"`
 	FEC_K             int    `json:"fec_k"`
 	FEC_M             int    `json:"fec_m"`
@@ -1303,6 +1310,7 @@ func (s *Session) GetMonitorStats() SessionStats {
 	s.muSend.Lock()
 	curM := s.curM
 	consecutiveOk := s.consecutiveOk
+	closing := s.closeSent || s.closeRecv || s.sendClosed
 	s.muSend.Unlock()
 
 	mode := "client"
@@ -1310,15 +1318,37 @@ func (s *Session) GetMonitorStats() SessionStats {
 		mode = "server"
 	}
 
-	var target string
-	if s.Conn != nil && s.Conn.RemoteAddr() != nil {
-		target = s.Conn.RemoteAddr().String()
+	state := "ACTIVE"
+	if s.IsClosed() {
+		state = "CLOSED"
+	} else if closing {
+		state = "CLOSING"
+	}
+
+	var target, local string
+	if s.Conn != nil {
+		if s.Conn.RemoteAddr() != nil {
+			target = s.Conn.RemoteAddr().String()
+		}
+		if s.Conn.LocalAddr() != nil {
+			local = s.Conn.LocalAddr().String()
+		}
+	}
+
+	var peerPEP string
+	if s.PEPAddr != nil {
+		peerPEP = s.PEPAddr.String()
 	}
 
 	return SessionStats{
 		StreamID:          s.StreamID,
 		Mode:              mode,
+		State:             state,
 		TargetAddr:        target,
+		LocalAddr:         local,
+		PeerPEPAddr:       peerPEP,
+		BandwidthBps:      s.Bandwidth,
+		LinkMTU:           s.LinkMTU,
 		CurM:              curM,
 		FEC_K:             s.FEC_K,
 		FEC_M:             s.FEC_M,

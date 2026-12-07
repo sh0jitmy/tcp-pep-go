@@ -1,0 +1,42 @@
+<div class="table-wrap">
+  {{if .Snapshot.Peers}}
+  <table>
+    <thead>
+      <tr>
+        <th>Peer PEP Endpoint</th>
+        <th>Direction</th>
+        <th>Status</th>
+        <th class="num">Sessions</th>
+        <th class="num">TX Rate (1s)</th>
+        <th class="num">RX Rate (1s)</th>
+        <th class="num">Total TX / RX</th>
+        <th class="num">Retrans (1s / Total / %)</th>
+        <th class="num">FEC Max M</th>
+        <th class="num">Losses</th>
+        <th>Configured Routes</th>
+        <th>Last Active</th>
+      </tr>
+    </thead>
+    <tbody>
+      {{range .Snapshot.Peers}}
+      <tr>
+        <td class="mono"><strong>{{.PeerAddr}}</strong></td>
+        <td class="mono">{{.Direction}}</td>
+        <td><span class="badge {{badgeClass .Status}}">{{.Status}}</span></td>
+        <td class="num">{{.ActiveSessions}}</td>
+        <td class="num">{{fmtRate .TxBytesPerSec}}</td>
+        <td class="num">{{fmtRate .RxBytesPerSec}}</td>
+        <td class="num">{{fmtBytes .TxBytesTotal}} / {{fmtBytes .RxBytesTotal}}</td>
+        <td class="num">{{fmtFloat1 .RetransPerSec}}/s &middot; {{.RetransTotal}} ({{fmtPct .RetransRatioPct}})</td>
+        <td class="num">{{.MaxCurM}} / {{.MaxFECM}}</td>
+        <td class="num">{{.Losses}}</td>
+        <td class="mono">{{joinStrings .ConfiguredRoutes}}</td>
+        <td class="mono" title="{{.LastActive}}">{{if .IdleAge}}{{.IdleAge}}{{else}}-{{end}}</td>
+      </tr>
+      {{end}}
+    </tbody>
+  </table>
+  {{else}}
+  <div class="empty-state">No Server &harr; Client PEP tunnel connections observed yet.</div>
+  {{end}}
+</div>

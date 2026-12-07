@@ -1,0 +1,97 @@
+<div class="kpi-grid">
+  <div class="card">
+    <div class="kpi-label">TX Rate (1s)</div>
+    <div class="kpi-value tx">{{fmtRate .Snapshot.Summary.TxBytesPerSec}}</div>
+    <div class="kpi-sub">{{fmtBps .Snapshot.Summary.TxBps}} &middot; {{fmtFloat1 .Snapshot.Summary.TxPacketsPerSec}} pkt/s</div>
+    <div class="kpi-sub">Total: {{fmtBytes .Snapshot.Summary.TxBytesTotal}} ({{.Snapshot.Summary.TxPacketsTotal}} pkts)</div>
+  </div>
+
+  <div class="card">
+    <div class="kpi-label">RX Rate (1s)</div>
+    <div class="kpi-value rx">{{fmtRate .Snapshot.Summary.RxBytesPerSec}}</div>
+    <div class="kpi-sub">{{fmtBps .Snapshot.Summary.RxBps}} &middot; {{fmtFloat1 .Snapshot.Summary.RxPacketsPerSec}} pkt/s</div>
+    <div class="kpi-sub">Total: {{fmtBytes .Snapshot.Summary.RxBytesTotal}} ({{.Snapshot.Summary.RxPacketsTotal}} pkts)</div>
+  </div>
+
+  <div class="card">
+    <div class="kpi-label">HARQ Retransmissions</div>
+    <div class="kpi-value {{if gt .Snapshot.Summary.RetransPerSec 0.0}}warn{{end}}">{{fmtFloat1 .Snapshot.Summary.RetransPerSec}} /s</div>
+    <div class="kpi-sub">Total: {{.Snapshot.Summary.RetransTotal}} &middot; Ratio: {{fmtPct .Snapshot.Summary.RetransRatioPct}}</div>
+    <div class="kpi-sub">Reported LQR Losses: {{.Snapshot.Summary.TotalLosses}}</div>
+  </div>
+
+  <div class="card">
+    <div class="kpi-label">Sessions &amp; Peers</div>
+    <div class="kpi-value">{{.Snapshot.Summary.ActiveSessions}} <span class="badge {{badgeClass .Snapshot.Summary.HealthStatus}}">{{.Snapshot.Summary.HealthStatus}}</span></div>
+    <div class="kpi-sub">Connected Peers: {{.Snapshot.Summary.ConnectedPeers}} (Configured: {{.Snapshot.Summary.ConfiguredPeers}})</div>
+    <div class="kpi-sub">Adaptive FEC M: avg {{fmtFloat1 .Snapshot.Summary.AvgCurM}} / max {{.Snapshot.Summary.MaxCurM}} (cap {{.Snapshot.Summary.MaxFECM}})</div>
+  </div>
+
+  <div class="card">
+    <div class="kpi-label">Daemon &amp; Runtime</div>
+    <div class="kpi-value">{{fmtUptime .Snapshot.UptimeSeconds}}</div>
+    <div class="kpi-sub">Goroutines: {{.Snapshot.Runtime.Goroutines}} &middot; Heap: {{fmtBytes .Snapshot.Runtime.HeapAllocBytes}}</div>
+    <div class="kpi-sub">Updated: {{.CollectedClock}}</div>
+  </div>
+</div>
+
+<div class="charts-grid">
+  <div class="chart-card">
+    <div class="chart-head">
+      <div class="chart-title">Throughput History (Last {{.ThroughputChart.SampleCount}}s)</div>
+      <div class="chart-legend">
+        <span><i class="legend-swatch swatch-tx"></i>TX {{fmtRate .Snapshot.Summary.TxBytesPerSec}}</span>
+        <span><i class="legend-swatch swatch-rx"></i>RX {{fmtRate .Snapshot.Summary.RxBytesPerSec}}</span>
+      </div>
+    </div>
+    <svg class="sparkline-svg" viewBox="0 0 {{.ThroughputChart.Width}} {{.ThroughputChart.Height}}" preserveAspectRatio="none" role="img" aria-label="TX and RX throughput sparkline">
+      <line x1="0" y1="60" x2="{{.ThroughputChart.Width}}" y2="60" stroke="#1f2d45" stroke-dasharray="4 4" stroke-width="1"/>
+      {{if .ThroughputChart.PrimaryArea}}
+      <polygon points="{{.ThroughputChart.PrimaryArea}}" fill="rgba(56, 189, 248, 0.14)"/>
+      <polyline points="{{.ThroughputChart.PrimaryLine}}" fill="none" stroke="#38bdf8" stroke-width="2" stroke-linejoin="round"/>
+      {{end}}
+      {{if .ThroughputChart.SecondArea}}
+      <polygon points="{{.ThroughputChart.SecondArea}}" fill="rgba(52, 211, 153, 0.12)"/>
+      <polyline points="{{.ThroughputChart.SecondLine}}" fill="none" stroke="#34d399" stroke-width="2" stroke-linejoin="round"/>
+      {{end}}
+    </svg>
+    <div class="chart-foot">
+      <span>Peak TX: {{fmtRate .Snapshot.Summary.PeakTxBytesPerSec}} &middot; Peak RX: {{fmtRate .Snapshot.Summary.PeakRxBytesPerSec}}</span>
+      <span>Scale max: {{.ThroughputChart.MaxLabel}}</span>
+    </div>
+  </div>
+
+  <div class="chart-card">
+    <div class="chart-head">
+      <div class="chart-title">HARQ Retransmissions / sec (Last {{.RetransChart.SampleCount}}s)</div>
+      <div class="chart-legend">
+        <span><i class="legend-swatch swatch-ret"></i>Retrans {{fmtFloat1 .Snapshot.Summary.RetransPerSec}} /s</span>
+      </div>
+    </div>
+    <svg class="sparkline-svg" viewBox="0 0 {{.RetransChart.Width}} {{.RetransChart.Height}}" preserveAspectRatio="none" role="img" aria-label="Retransmissions per second sparkline">
+      <line x1="0" y1="60" x2="{{.RetransChart.Width}}" y2="60" stroke="#1f2d45" stroke-dasharray="4 4" stroke-width="1"/>
+      {{if .RetransChart.PrimaryArea}}
+      <polygon points="{{.RetransChart.PrimaryArea}}" fill="rgba(251, 191, 36, 0.18)"/>
+      <polyline points="{{.RetransChart.PrimaryLine}}" fill="none" stroke="#fbbf24" stroke-width="2" stroke-linejoin="round"/>
+      {{end}}
+    </svg>
+    <div class="chart-foot">
+      <span>Cumulative Retrans: {{.Snapshot.Summary.RetransTotal}} ({{fmtPct .Snapshot.Summary.RetransRatioPct}})</span>
+      <span>Scale max: {{.RetransChart.MaxLabel}}</span>
+    </div>
+  </div>
+</div>
+
+{{if .Snapshot.Nodes}}
+<div class="node-strip">
+  {{range .Snapshot.Nodes}}
+  <span><strong>MODE:</strong> {{.Mode}}</span>
+  <span><strong>LISTEN:</strong> {{.ListenAddr}}</span>
+  {{if .UDPAddr}}<span><strong>UDP:</strong> {{.UDPAddr}}</span>{{end}}
+  <span><strong>MTU:</strong> {{.MTU}}B</span>
+  <span><strong>SHAPER:</strong> {{if gt .BandwidthBps 0}}{{.BandwidthBps}} bps{{else}}unlimited{{end}}</span>
+  <span><strong>FEC:</strong> K={{.FECK}}, M={{.FECM}}</span>
+  <span><strong>HF:</strong> {{if .HFEnabled}}ON{{else}}OFF{{end}}</span>
+  {{end}}
+</div>
+{{end}}
