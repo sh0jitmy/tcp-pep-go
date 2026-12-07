@@ -1,0 +1,81 @@
+{{if .StatusNotice}}
+<div class="notice notice-ok">{{.StatusNotice}}</div>
+{{end}}
+{{if .ErrorNotice}}
+<div class="notice notice-err">{{.ErrorNotice}}</div>
+{{end}}
+
+{{if .HF}}
+<div class="hf-grid">
+  <div class="card">
+    <div class="kpi-label">HF Bandwidth Optimization</div>
+    <dl class="kv-list">
+      <dt>Input Bytes &rarr; HF TX Bytes</dt>
+      <dd>{{fmtBytes .HF.Metrics.InputBytes}} &rarr; {{fmtBytes .HF.Metrics.HFTxBytes}}</dd>
+      <dt>Bandwidth Savings</dt>
+      <dd>{{bandwidthSavingsPct .HF.Metrics.InputBytes .HF.Metrics.HFTxBytes}}</dd>
+      <dt>Coalesced (In Pkts &rarr; Frames)</dt>
+      <dd>{{.HF.Metrics.CoalescedInputPackets}} &rarr; {{.HF.Metrics.CoalescedOutputFrames}}</dd>
+      <dt>Compression Applied / Low-Gain Skip</dt>
+      <dd>{{.HF.Metrics.CompressionApplied}} / {{.HF.Metrics.CompressionSkippedLowGain}}</dd>
+      <dt>Delta Applied / Context Resyncs</dt>
+      <dd>{{.HF.Metrics.DeltaApplied}} / {{.HF.Metrics.ContextResyncComplete}}</dd>
+      <dt>Local Cache Hits (Saved)</dt>
+      <dd>{{.HF.Metrics.CacheHits}} ({{fmtBytes .HF.Metrics.CacheSavedBytes}})</dd>
+      <dt>Encrypted Bypasses</dt>
+      <dd>{{.HF.Metrics.EncryptionBypassCount}}</dd>
+      <dt>TTL Dropped / Overflow Dropped</dt>
+      <dd>{{.HF.Metrics.TTLDroppedPackets}} / {{.HF.Metrics.OverflowDroppedPackets}}</dd>
+    </dl>
+  </div>
+
+  <div class="card">
+    <div class="kpi-label">Live HF Radio Link / ARQ / ALE State</div>
+    <dl class="kv-list">
+      <dt>Effective Rate</dt>
+      <dd>{{.HF.Link.EffectiveBps}} bps</dd>
+      <dt>Modulation / SNR</dt>
+      <dd>{{if .HF.Link.Modulation}}{{.HF.Link.Modulation}}{{else}}-{{end}} / {{fmtFloat1 .HF.Link.SNR}} dB</dd>
+      <dt>ARQ State (In-Flight / Max)</dt>
+      <dd><span class="badge {{badgeClass (printf "%s" .HF.Link.ARQState)}}">{{.HF.Link.ARQState}}</span> {{.HF.Link.ARQInFlight}}/{{.HF.Link.ARQMaxWindow}}</dd>
+      <dt>Duplex State</dt>
+      <dd><span class="badge {{badgeClass (printf "%s" .HF.Link.DuplexState)}}">{{.HF.Link.DuplexState}}</span></dd>
+      <dt>ALE State / Channel</dt>
+      <dd><span class="badge {{badgeClass (printf "%s" .HF.Link.ALEState)}}">{{.HF.Link.ALEState}}</span> {{if .HF.Link.ALEChannel}}{{.HF.Link.ALEChannel}}{{else}}-{{end}}</dd>
+      <dt>Link Can Transmit</dt>
+      <dd>{{if .HF.CanTransmit}}<span class="badge badge-ok">YES</span>{{else}}<span class="badge badge-err">PAUSED ({{.HF.PauseReason}})</span>{{end}}</dd>
+    </dl>
+
+    {{if .CanControl}}
+    <form hx-post="/ui/actions/link" hx-target="#hf-panel" hx-swap="innerHTML" style="margin-top: 14px; border-top: 1px solid var(--border); padding-top: 12px;">
+      <div class="kpi-label">Admin Link Control</div>
+      <div class="form-grid">
+        <div class="field">
+          <label for="hf-bps">Effective bps</label>
+          <input id="hf-bps" name="effective_bps" type="number" min="0" class="input" value="{{.HF.Link.EffectiveBps}}">
+        </div>
+        <div class="field">
+          <label for="hf-ale">ALE State</label>
+          <select id="hf-ale" name="ale_state" class="select">
+            <option value="linked" {{if eq (printf "%s" .HF.Link.ALEState) "linked"}}selected{{end}}>linked</option>
+            <option value="scanning" {{if eq (printf "%s" .HF.Link.ALEState) "scanning"}}selected{{end}}>scanning</option>
+            <option value="calling" {{if eq (printf "%s" .HF.Link.ALEState) "calling"}}selected{{end}}>calling</option>
+            <option value="switching" {{if eq (printf "%s" .HF.Link.ALEState) "switching"}}selected{{end}}>switching</option>
+            <option value="disconnected" {{if eq (printf "%s" .HF.Link.ALEState) "disconnected"}}selected{{end}}>disconnected</option>
+          </select>
+        </div>
+        <div class="field">
+          <label for="hf-chan">ALE Channel</label>
+          <input id="hf-chan" name="ale_channel" type="text" class="input" value="{{.HF.Link.ALEChannel}}" placeholder="CH-01">
+        </div>
+        <div class="field" style="justify-content: flex-end;">
+          <button type="submit" class="btn">Apply Link State</button>
+        </div>
+      </div>
+    </form>
+    {{end}}
+  </div>
+</div>
+{{else}}
+<div class="card empty-state">HF-IP PEP engine is not enabled on this node.</div>
+{{end}}

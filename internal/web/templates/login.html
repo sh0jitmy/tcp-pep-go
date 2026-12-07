@@ -1,0 +1,41 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{{.Title}}</title>
+  <link rel="stylesheet" href="{{.BasePath}}/static/css/dashboard.css">
+</head>
+<body>
+  <main class="login-shell">
+    <section class="login-card">
+      <div class="brand" style="margin-bottom: 14px;">
+        <span class="brand-dot"></span>
+        <div>
+          <h1>TCP-PEP-GO Monitor</h1>
+          <div class="brand-sub">On-Premise HTMX Telemetry Dashboard</div>
+        </div>
+      </div>
+      <p>Sign in with your monitoring API key (<code>read:</code> for view-only, <code>admin:</code> for HF link control).</p>
+      {{if .ErrorMsg}}
+      <div class="notice notice-err" role="alert">{{.ErrorMsg}}</div>
+      {{end}}
+      <form class="login-form" method="post" action="{{.BasePath}}/login">
+        <div class="field">
+          <label for="api_key">API Key</label>
+          <input id="api_key" name="api_key" type="password" class="input" autocomplete="current-password" required autofocus placeholder="Enter API key">
+        </div>
+        <button type="submit" class="btn">Sign In</button>
+      </form>
+      <div style="margin-top: 14px; display: flex; gap: 8px; flex-wrap: wrap;">
+        {{if .TLSEnabled}}
+        <span class="badge badge-ok">TLS 1.2+ ACTIVE</span>
+        {{else}}
+        <span class="badge badge-warn">HTTP LOOPBACK</span>
+        {{end}}
+        <span class="badge badge-info">HttpOnly Session</span>
+      </div>
+    </section>
+  </main>
+</body>
+</html>

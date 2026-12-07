@@ -1,0 +1,52 @@
+<div class="table-wrap">
+  {{if .Sessions}}
+  <table>
+    <thead>
+      <tr>
+        <th>Stream</th>
+        <th>Mode</th>
+        <th>State</th>
+        <th>Target TCP</th>
+        <th>Peer PEP (UDP)</th>
+        <th class="num">TX / s</th>
+        <th class="num">RX / s</th>
+        <th class="num">TX / RX Total</th>
+        <th class="num">FEC (K / curM / M)</th>
+        <th class="num">Retrans (/s &middot; Total &middot; %)</th>
+        <th class="num">Losses / OK</th>
+        <th>Last Active</th>
+      </tr>
+    </thead>
+    <tbody>
+      {{range .Sessions}}
+      <tr>
+        <td class="mono"><strong>#{{.StreamID}}</strong></td>
+        <td class="mono">{{.Mode}}</td>
+        <td><span class="badge {{badgeClass .State}}">{{.State}}</span></td>
+        <td class="mono">{{if .TargetAddr}}{{.TargetAddr}}{{else}}-{{end}}</td>
+        <td class="mono">{{if .PeerPEPAddr}}{{.PeerPEPAddr}}{{else}}-{{end}}</td>
+        <td class="num">{{fmtRate .TxBytesPerSec}}<br><span style="color:var(--text-muted);font-size:11px;">{{fmtFloat1 .TxPacketsPerSec}} pkt/s</span></td>
+        <td class="num">{{fmtRate .RxBytesPerSec}}<br><span style="color:var(--text-muted);font-size:11px;">{{fmtFloat1 .RxPacketsPerSec}} pkt/s</span></td>
+        <td class="num">{{fmtBytes .TxBytes}} / {{fmtBytes .RxBytes}}<br><span style="color:var(--text-muted);font-size:11px;">{{.TxPackets}} / {{.RxPackets}} pkts</span></td>
+        <td class="num">K={{.FECK}} &middot; <strong>{{.CurM}}</strong>/{{.FECM}}</td>
+        <td class="num {{if gt .TxRetransmissions 0}}warn{{end}}">{{fmtFloat1 .RetransPerSec}}/s &middot; {{.TxRetransmissions}} ({{fmtPct .RetransRatioPct}})</td>
+        <td class="num">{{.Losses}} / {{.ConsecutiveOk}}</td>
+        <td class="mono" title="{{.LastActive}}">{{.IdleAge}}</td>
+      </tr>
+      {{end}}
+    </tbody>
+  </table>
+  {{else}}
+  <div class="empty-state">
+    {{if .Query}}
+    No sessions matched filter <code>{{.Query}}</code> (active total: {{.TotalCount}}).
+    {{else}}
+    No active PEP sessions currently held.
+    {{end}}
+  </div>
+  {{end}}
+</div>
+<div class="chart-foot" style="padding: 6px 4px 0;">
+  <span>Showing {{.MatchedCount}} of {{.TotalCount}} active session(s){{if .Query}} &middot; Filter: "{{.Query}}"{{end}}</span>
+  <span>Sampled at {{.CollectedAt}}</span>
+</div>

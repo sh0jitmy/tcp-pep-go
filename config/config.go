@@ -18,6 +18,7 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"sort"
 	"strings"
 	"sync"
 
@@ -133,4 +134,28 @@ func (r *Router) Lookup(destAddr string) (string, error) {
 		return "", err
 	}
 	return rule.ServerPEP, nil
+}
+
+// ListRoutes returns a deterministic snapshot of all configured exact and subnet routes.
+func (r *Router) ListRoutes() []RouteConfig {
+	if r == nil {
+		return nil
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+
+	routes := make([]RouteConfig, 0, len(r.exactMatches)+len(r.subnets))
+	for _, rule := range r.exactMatches {
+		routes = append(routes, rule)
+	}
+	for _, sub := range r.subnets {
+		routes = append(routes, sub.rule)
+	}
+	sort.Slice(routes, func(i, j int) bool {
+		if routes[i].OriginalDst != routes[j].OriginalDst {
+			return routes[i].OriginalDst < routes[j].OriginalDst
+		}
+		return routes[i].ServerPEP < routes[j].ServerPEP
+	})
+	return routes
 }
