@@ -1,4 +1,4 @@
-GOLANG_CI_LINT_VERSION  ?= v2.11.4
+GOLANG_CI_LINT_VERSION  ?= v2.16.0
 
 .PHONY: build test lintcheck staticcheck vulncheck check clean fmt license-add license-check
 
@@ -36,8 +36,8 @@ license-check:
 
 lintcheck: fmt
 	@if ! command -v golangci-lint >/dev/null 2>&1; then \
-		echo "Installing golangci-lint..."; \
-		curl -sSfL https://raw.githubusercontent.com/golangci/golangci-lint/master/install.sh | sh -s -- -b $$(go env GOPATH)/bin $(GOLANG_CI_LINT_VERSION); \
+		echo "Installing golangci-lint $(GOLANG_CI_LINT_VERSION)..."; \
+		go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@$(GOLANG_CI_LINT_VERSION); \
 	fi
 	golangci-lint run ./...
 
@@ -53,7 +53,8 @@ vulncheck:
 		echo "Installing govulncheck..."; \
 		go install golang.org/x/vuln/cmd/govulncheck@latest; \
 	fi
-	govulncheck ./...
+	govulncheck -scan=module
+	@tmpbin=$$(mktemp) && trap 'rm -f "$$tmpbin"' EXIT && go build -o "$$tmpbin" ./cmd && govulncheck -mode=binary "$$tmpbin"
 
 check: license-check lintcheck staticcheck vulncheck test
 
