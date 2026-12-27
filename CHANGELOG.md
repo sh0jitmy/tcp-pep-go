@@ -1,5 +1,9 @@
 # Changelog
 
+## [v0.0.5](https://github.com/sh0jitmy/tcp-pep-go/compare/v0.0.4...v0.0.5) - 2026-12-27
+
+- chore(deps): upgrade Go to 1.27.5 and update module dependencies by @sh0jitmy in https://github.com/sh0jitmy/tcp-pep-go/pull/42
+
 ## [v0.0.4](https://github.com/sh0jitmy/tcp-pep-go/compare/v0.0.3...v0.0.4) - 2026-12-07
 
 - feat: add embedded HTMX real-time PEP monitoring dashboard by @sh0jitmy in https://github.com/sh0jitmy/tcp-pep-go/pull/33
