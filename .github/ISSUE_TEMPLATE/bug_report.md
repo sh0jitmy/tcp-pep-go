@@ -23,7 +23,7 @@ A clear and concise description of what you expected to happen.
 
 **Environment (please complete the following information):**
 - OS: [e.g. Linux / macOS]
-- Go Version: [e.g. 1.25.0]
+- Go Version: [e.g. 1.27.5]
 - Mode: [e.g. client / server]
 - Configurations (MTU, Bandwidth, K, M):
 
@@ -48,7 +48,7 @@ Add any other context about the problem here (logs, shaper queue status, etc.).
 
 **動作環境:**
 - OS: [例: Linux / macOS]
-- Go バージョン: [例: 1.25.0]
+- Go バージョン: [例: 1.27.5]
 - モード: [例: client / server]
 - 設定値 (MTU, Bandwidth, K, M):
 

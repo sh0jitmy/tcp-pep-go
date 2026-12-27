@@ -60,7 +60,7 @@ graph LR
 ## Installation & Build
 
 ### Prerequisites
-- Go 1.26 or later
+- Go 1.27 or later
 
 ### Building the Daemon
 Use the provided `Makefile` to build and test:
